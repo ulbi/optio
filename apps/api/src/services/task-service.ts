@@ -2,6 +2,7 @@ import { eq, desc, and, or, ilike, gte, lte, isNull, sql } from "drizzle-orm";
 import { ensurePrimaryPrRow, prNumberFromUrl } from "./task-pr-service.js";
 import { db } from "../db/client.js";
 import { tasks, taskEvents, taskLogs, users, repos, workRuns } from "../db/schema.js";
+import { closeObligationsForTask } from "./task-obligation-service.js";
 import * as runLogService from "./run-log-service.js";
 import {
   TaskState,
@@ -523,6 +524,18 @@ async function writeTransition(
     message,
     userId,
   });
+
+  if (
+    toState === TaskState.COMPLETED ||
+    toState === TaskState.FAILED ||
+    toState === TaskState.CANCELLED
+  ) {
+    try {
+      await closeObligationsForTask(exec as never, id);
+    } catch (err) {
+      logger.warn({ err, taskId: id }, "Failed to close obligations on terminal transition");
+    }
+  }
 
   return { id, task, currentState, toState, trigger, updatedTask: updated[0], previous };
 }

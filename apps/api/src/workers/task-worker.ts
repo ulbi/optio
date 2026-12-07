@@ -90,6 +90,7 @@ import {
   codexModelFlags,
 } from "../services/pooled-agent-command.js";
 import { addUsage } from "../services/run-usage.js";
+import { recordToolCall } from "../services/task-obligation-service.js";
 import {
   buildAgentEnvironment,
   connectionShellEnv,
@@ -1056,6 +1057,9 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     },
     onEntries(entries) {
       for (const entry of entries) activity.mark(entry.type);
+      for (const entry of entries)
+        if (entry.type === "tool_use")
+          void recordToolCall(db, taskId, entry.metadata?.toolName);
     },
     publish: (row) => taskService.publishTaskLogRow(taskId, row),
     async onChunk() {

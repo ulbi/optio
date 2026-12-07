@@ -223,6 +223,10 @@ function runColumns() {
     consumedBytes: bigint("consumed_bytes", { mode: "number" }).notNull().default(0),
     attachedBy: text("attached_by"),
     attachLeaseUntil: timestamp("attach_lease_until", { withTimezone: true }),
+    turns: integer("turns").notNull().default(0),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    subagentForks: integer("subagent_forks").notNull().default(0),
+    subagentCompletions: integer("subagent_completions").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
@@ -270,6 +274,25 @@ export const workRuns = pgTable(
 
 /** Repo runs: the `repo_tasks` view over the runs table. */
 export const tasks = pgTable("repo_tasks", runColumns());
+
+export const taskObligations = pgTable(
+  "task_obligations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    taskId: uuid("task_id")
+      .notNull()
+      .references(() => workRuns.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    childRef: text("child_ref").notNull(),
+    state: text("state").notNull().default("open"),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+    closedAt: timestamp("closed_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("task_obligations_task_id_idx").on(table.taskId),
+    index("task_obligations_task_state_idx").on(table.taskId, table.state),
+  ],
+);
 
 export const taskEvents = pgTable(
   "task_events",

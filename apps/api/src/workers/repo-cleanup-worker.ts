@@ -2,7 +2,8 @@ import { isPodNotFound } from "../utils/pod-status.js";
 import { Queue, Worker } from "bullmq";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { agentPods, podHealthEvents, prReviewRuns, tasks, repos } from "../db/schema.js";
+import { agentPods, podHealthEvents, prReviewRuns, tasks, repos, taskObligations, workRuns } from "../db/schema.js";
+import { decideStale, readBaseline } from "../services/task-obligation-service.js";
 import { deletePod } from "../services/agent-pod-pool.js";
 import {
   cleanupIdleRepoPods,
@@ -475,7 +476,7 @@ export async function sweepPods(): Promise<void> {
   // hasn't moved in OPTIO_STALE_TASK_MS — the reconciler's heartbeat-based
   // decideRunning stall handler is a safety net, not a replacement.
   const STALE_TASK_MS = parseIntEnv("OPTIO_STALE_TASK_MS", 600000); // 10 min
-  const staleTasks = await db
+  const candidates = await db
     .select()
     .from(tasks)
     .where(
@@ -484,10 +485,27 @@ export async function sweepPods(): Promise<void> {
               AND ${tasks.updatedAt} < NOW() - INTERVAL '1 millisecond' * ${STALE_TASK_MS}`,
     );
 
-  for (const task of staleTasks) {
+  for (const task of candidates) {
     try {
-      // Silence cannot prove that side effects did not happen. Preserve
-      // the checkout and require explicit recovery instead of replaying.
+      const baseline = readBaseline(task);
+      const [fresh] = await db
+        .select({
+          turns: workRuns.turns,
+          toolCalls: workRuns.toolCalls,
+          inputTokens: workRuns.inputTokens,
+          outputTokens: workRuns.outputTokens,
+          consumedBytes: workRuns.consumedBytes,
+          subagentForks: workRuns.subagentForks,
+          subagentCompletions: workRuns.subagentCompletions,
+        })
+        .from(workRuns)
+        .where(eq(workRuns.id, task.id));
+      const [openRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(taskObligations)
+        .where(sql`${taskObligations.taskId} = ${task.id} AND ${taskObligations.state} = 'open'`);
+      const current = readBaseline({ ...(fresh ?? {}), obligationsOpen: Number(openRow?.n ?? 0) });
+      if (!decideStale(baseline, current)) continue;
       await updateWorktreeState(task.id, "preserved");
       await taskService.transitionTask(
         task.id,

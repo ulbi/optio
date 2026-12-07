@@ -4,6 +4,7 @@ import { tasks } from "../db/schema.js";
 import { TaskState } from "@optio/shared";
 import * as taskService from "./task-service.js";
 import { taskQueue } from "../workers/task-worker.js";
+import { registerSubagentObligation, bumpObligationCounter } from "./task-obligation-service.js";
 import { logger } from "../logger.js";
 
 export interface SubtaskInput {
@@ -59,6 +60,12 @@ export async function createSubtask(input: SubtaskInput) {
       blocksParent: input.blocksParent ?? false,
     })
     .where(eq(tasks.id, subtask.id));
+
+  try {
+    await registerSubagentObligation(db, input.parentTaskId, subtask.id);
+  } catch (err) {
+    logger.warn({ err, parentTaskId: input.parentTaskId }, "Failed to register subagent obligation");
+  }
 
   logger.info(
     { parentTaskId: input.parentTaskId, subtaskId: subtask.id, taskType: input.taskType },
@@ -143,6 +150,12 @@ export async function checkBlockingSubtasks(parentTaskId: string) {
 export async function onSubtaskComplete(subtaskId: string) {
   const subtask = await taskService.getTask(subtaskId);
   if (!subtask?.parentTaskId) return;
+
+  try {
+    await bumpObligationCounter(db, subtask.parentTaskId, "subagent_completions", 1);
+  } catch (err) {
+    logger.warn({ err, parentTaskId: subtask.parentTaskId }, "Failed to count subagent completion");
+  }
 
   // ── Pipeline step auto-chaining ─────────────────────────────────
   // When a step completes, auto-queue the next step by subtaskOrder.

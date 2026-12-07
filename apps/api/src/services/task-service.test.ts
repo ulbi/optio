@@ -36,6 +36,7 @@ vi.mock("../db/schema.js", () => ({
   },
   taskEvents: { taskId: "taskId", createdAt: "createdAt", userId: "userId" },
   taskLogs: { taskId: "taskId", timestamp: "timestamp", logType: "logType", content: "content" },
+  taskObligations: { id: "id", taskId: "taskId", state: "state" },
   users: { id: "id", displayName: "display_name", avatarUrl: "avatar_url" },
   repos: { repoUrl: "repoUrl" },
   workRuns: { id: "id", execState: "exec_state", execPid: "exec_pid", lastPodId: "last_pod_id" },
@@ -233,6 +234,35 @@ describe("transitionTask", () => {
     vi.mocked(db as any).returning.mockResolvedValueOnce([]);
     await expect(transitionTask("t1", TaskState.PROVISIONING, "w")).rejects.toBeInstanceOf(
       StateRaceError,
+    );
+  });
+});
+
+describe("transitionTask closes obligations on terminal states", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it.each([TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED])(
+    "closes open obligations when transitioning to %s",
+    async (toState) => {
+      const task = { id: "t1", state: "running", startedAt: new Date(), ticketSource: null };
+      vi.mocked(db.select().from(undefined as any).where).mockResolvedValueOnce([task]);
+      vi.mocked(db as any).returning.mockResolvedValueOnce([{ ...task, state: toState }]);
+      vi.mocked(db.insert(undefined as any).values).mockResolvedValueOnce(undefined as any);
+      await transitionTask("t1", toState, "done");
+      expect(db.update(undefined as any).set).toHaveBeenCalledWith(
+        expect.objectContaining({ state: "closed" }),
+      );
+    },
+  );
+
+  it("does not close obligations on non-terminal transitions", async () => {
+    const task = { id: "t1", state: "pending", startedAt: null };
+    vi.mocked(db.select().from(undefined as any).where).mockResolvedValueOnce([task]);
+    vi.mocked(db as any).returning.mockResolvedValueOnce([{ ...task, state: "queued" }]);
+    vi.mocked(db.insert(undefined as any).values).mockResolvedValueOnce(undefined as any);
+    await transitionTask("t1", TaskState.QUEUED, "trigger");
+    expect(db.update(undefined as any).set).not.toHaveBeenCalledWith(
+      expect.objectContaining({ state: "closed" }),
     );
   });
 });
