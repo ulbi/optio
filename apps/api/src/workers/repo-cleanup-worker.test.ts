@@ -108,6 +108,21 @@ vi.mock("../db/schema.js", () => ({
     taskId: "taskEvents.taskId",
     trigger: "taskEvents.trigger",
   },
+  workRuns: {
+    id: "workRuns.id",
+    turns: "workRuns.turns",
+    toolCalls: "workRuns.toolCalls",
+    inputTokens: "workRuns.inputTokens",
+    outputTokens: "workRuns.outputTokens",
+    consumedBytes: "workRuns.consumedBytes",
+    subagentForks: "workRuns.subagentForks",
+    subagentCompletions: "workRuns.subagentCompletions",
+  },
+  taskObligations: {
+    id: "taskObligations.id",
+    taskId: "taskObligations.taskId",
+    state: "taskObligations.state",
+  },
   repos: {
     repoUrl: "repos.repoUrl",
     stallThresholdMs: "repos.stallThresholdMs",
@@ -964,6 +979,22 @@ describe("repo-cleanup-worker", () => {
         expect(mockTaskQueueAdd).not.toHaveBeenCalled();
       },
     );
+
+    it("does not flag a task whose counters moved since the candidate read", async () => {
+      const task = makeTask({ id: "moved", state: "running" });
+      selectResults = [[], [task], [{ turns: 9, toolCalls: 3, inputTokens: 0, outputTokens: 0, consumedBytes: 0, subagentForks: 0, subagentCompletions: 0 }], []];
+      await processorFn();
+      expect(mockUpdateWorktree).not.toHaveBeenCalledWith("moved", "preserved");
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+    });
+
+    it("does not flag a task with a live obligation outstanding", async () => {
+      const task = makeTask({ id: "owned", state: "running" });
+      selectResults = [[], [task], [{}], [{ n: 1 }]];
+      await processorFn();
+      expect(mockUpdateWorktree).not.toHaveBeenCalledWith("owned", "preserved");
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+    });
   });
 
   // ── Reconciliation & cleanup ──────────────────────────────────────────

@@ -28,6 +28,18 @@ vi.mock("../db/schema.js", () => ({
     id: "workspaces.id",
     slug: "workspaces.slug",
   },
+  workRuns: {
+    id: "workRuns.id",
+    turns: "workRuns.turns",
+    toolCalls: "workRuns.toolCalls",
+    subagentForks: "workRuns.subagentForks",
+    subagentCompletions: "workRuns.subagentCompletions",
+  },
+  taskObligations: {
+    id: "taskObligations.id",
+    taskId: "taskObligations.taskId",
+    state: "taskObligations.state",
+  },
 }));
 
 vi.mock("./task-service.js", () => ({
