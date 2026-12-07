@@ -104,6 +104,17 @@ import {
 import { applyGitAccess, requiredGitTokenSecret } from "../services/git-access-env.js";
 import { activityFlusher } from "../services/activity-flush.js";
 import { TASK_CLAIM_KEY, withClaimLock } from "../services/claim-lock.js";
+import { isTransientRunStartError } from "@optio/container-runtime";
+
+export function shouldRetryProvisioning(
+  err: unknown,
+  startAttempted: boolean,
+  state: string,
+): boolean {
+  if (state !== "provisioning") return false;
+  if (!startAttempted) return true;
+  return isTransientRunStartError(err);
+}
 
 const bullmqOpts = getBullMQOptions();
 
@@ -849,7 +860,7 @@ export function startTaskWorker() {
             await repoPool.updateWorktreeState(taskId, "dirty").catch(() => {});
             // If the task is still provisioning (pod never started), check if
             // the error is recoverable and we haven't exceeded the retry cap.
-            if (currentTask.state === "provisioning" && !startAttempted) {
+            if (shouldRetryProvisioning(err, startAttempted, currentTask.state)) {
               const MAX_PROVISIONING_RETRIES = 3;
               const errStr = describeError(err);
               const classified = classifyError(errStr);

@@ -68,6 +68,17 @@ import { logger } from "../logger.js";
 import { instrumentWorkerProcessor } from "../telemetry/instrument-worker.js";
 
 import { getBullMQOptions } from "../services/redis-config.js";
+import { isTransientRunStartError } from "@optio/container-runtime";
+
+export function shouldRetryWorkflowProvisioning(
+  err: unknown,
+  executionAttempted: boolean,
+  state: string,
+): boolean {
+  if (state !== "running") return false;
+  if (!executionAttempted) return true;
+  return isTransientRunStartError(err);
+}
 
 const bullmqOpts = getBullMQOptions();
 
@@ -446,7 +457,7 @@ export function startWorkflowWorker() {
             const fromState = currentRun.state as WorkflowRunState;
 
             // Provisioning retry for recoverable errors
-            if (fromState === WorkflowRunState.RUNNING && !executionAttempted) {
+            if (shouldRetryWorkflowProvisioning(err, executionAttempted, fromState)) {
               const MAX_PROVISIONING_RETRIES = 3;
               if (provisioningRetryCount < MAX_PROVISIONING_RETRIES) {
                 log.warn(
@@ -486,15 +497,17 @@ export function startWorkflowWorker() {
 
             // Terminal failure (of this attempt, if it got as far as claiming one)
             if (canTransitionWorkflowRun(fromState, WorkflowRunState.FAILED)) {
+              const transientStart = isTransientRunStartError(err);
+              const executionUnknown = executionAttempted && !transientStart;
               await transitionWorkflowRunCas(
                 workflowRunId,
                 fromState,
                 WorkflowRunState.FAILED,
                 {
-                  errorMessage: executionAttempted
+                  errorMessage: executionUnknown
                     ? `Execution outcome unknown: ${describeError(err)}. Inspect before retrying.`
                     : describeError(err),
-                  recoveryRequired: executionAttempted,
+                  recoveryRequired: executionUnknown,
                   finishedAt: new Date(),
                 },
                 { startedAt: attemptStartedAt },

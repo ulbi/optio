@@ -10,9 +10,11 @@ import {
   ingestPrToolCallLine,
   runResultColumns,
   shouldEscalateNoPr,
+  shouldRetryProvisioning,
 } from "./task-worker.js";
 import { buildInitialClaudeStreamMessage } from "../services/pooled-agent-command.js";
 import { ClaudeCodeAdapter } from "@optio/agent-adapters";
+import { RunStartError } from "@optio/container-runtime";
 import { PrToolCallTracker, shellQuote } from "@optio/shared";
 
 describe("buildAgentCommand", () => {
@@ -905,5 +907,23 @@ describe("runResultColumns", () => {
   it("writes no error column when the run has no error", () => {
     expect(runResultColumns({ summary: "ok" })).toEqual({ resultSummary: "ok" });
     expect(runResultColumns({})).toEqual({ resultSummary: undefined });
+  });
+});
+
+describe("shouldRetryProvisioning", () => {
+  it("retries a transient start failure even though the start was attempted", () => {
+    const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
+    expect(shouldRetryProvisioning(err, true, "provisioning")).toBe(true);
+  });
+
+  it("does not retry output that proves the script ran and failed", () => {
+    const err = new RunStartError("script failed", "boom", { emptyOutput: false });
+    expect(shouldRetryProvisioning(err, true, "provisioning")).toBe(false);
+  });
+
+  it("still retries plain provisioning failures and refuses tasks in other states", () => {
+    expect(shouldRetryProvisioning(new Error("boom"), false, "provisioning")).toBe(true);
+    const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
+    expect(shouldRetryProvisioning(err, true, "running")).toBe(false);
   });
 });

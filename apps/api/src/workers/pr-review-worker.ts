@@ -76,6 +76,19 @@ import { buildAgentEnvironment } from "../services/agent-environment-service.js"
 import { applyGitAccess, requiredGitTokenSecret } from "../services/git-access-env.js";
 import { buildInitialClaudeStreamMessage } from "../services/pooled-agent-command.js";
 import { buildAgentCommand } from "./task-worker.js";
+import { isTransientRunStartError, RunStartError } from "@optio/container-runtime";
+
+const MAX_TRANSIENT_START_ATTEMPTS = 3;
+
+export function transientStartRetry(
+  err: unknown,
+  startAttempts: number,
+  maxStartAttempts = MAX_TRANSIENT_START_ATTEMPTS,
+): { requeue: boolean; nextAttempts: number } {
+  if (!isTransientRunStartError(err)) return { requeue: false, nextAttempts: startAttempts };
+  if (startAttempts >= maxStartAttempts) return { requeue: false, nextAttempts: startAttempts };
+  return { requeue: true, nextAttempts: startAttempts + 1 };
+}
 
 const bullmqOpts = getBullMQOptions();
 
@@ -584,6 +597,46 @@ export function startPrReviewWorker() {
         }
         log.error({ err }, "PR review run failed");
         const msg = describeError(err);
+        if (err instanceof RunStartError) {
+          const attempts = Number(
+            (run.metadata as { startAttempts?: unknown } | null)?.startAttempts ?? 0,
+          );
+          const decision = transientStartRetry(err, attempts);
+          if (decision.requeue) {
+            const [requeued] = await db
+              .update(prReviewRuns)
+              .set({
+                state: PrReviewRunState.QUEUED,
+                errorMessage: msg,
+                metadata: sql`COALESCE(${prReviewRuns.metadata}, '{}'::jsonb) || ${JSON.stringify({ startAttempts: decision.nextAttempts })}::jsonb`,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(eq(prReviewRuns.id, runId), inArray(prReviewRuns.state, ACTIVE_RUN_STATES)),
+              )
+              .returning({ id: prReviewRuns.id });
+            if (requeued) {
+              await publishEvent({
+                type: "pr_review_run:state_changed",
+                prReviewId: run.prReviewId,
+                runId,
+                fromState: PrReviewRunState.PROVISIONING,
+                toState: PrReviewRunState.QUEUED,
+                timestamp: new Date().toISOString(),
+              });
+              log.warn(
+                { startAttempts: decision.nextAttempts },
+                "Transient run-start failure; re-queuing the run",
+              );
+              await prReviewRunQueue.add(job.name, job.data, {
+                jobId: `${runId}-startretry-${Date.now()}`,
+                delay: 30_000 + Math.floor(Math.random() * 5000),
+                removeOnComplete: true,
+              });
+              return;
+            }
+          }
+        }
         // Only while the run is still active: a cancel stands.
         await transitionRunFromActive(runId, PrReviewRunState.FAILED, { errorMessage: msg }).catch(
           () => null,

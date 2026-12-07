@@ -11,6 +11,7 @@ export type {
   RunStdinInput,
   RunKillInput,
 } from "./types.js";
+export type { RunStartOptions } from "./run-protocol.js";
 export {
   RUN_STARTED_MARKER,
   RUN_EXIT_MARKER,
@@ -36,6 +37,7 @@ export {
   RunStartError,
   RunDeliverError,
   RunStdinClosedError,
+  isTransientRunStartError,
 } from "./run-protocol.js";
 export { DockerContainerRuntime } from "./docker.js";
 export type { DockerRuntimeOptions } from "./docker.js";

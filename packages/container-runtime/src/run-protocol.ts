@@ -45,7 +45,7 @@
  * fake runtime plays them with local processes and the same files.
  */
 import { shellQuote } from "@optio/shared";
-import type { ContainerHandle, ExecSession } from "@optio/shared";
+import type { ContainerHandle, ContainerStatus, ExecSession } from "@optio/shared";
 import type { Readable } from "node:stream";
 import type {
   ContainerRuntime,
@@ -54,6 +54,16 @@ import type {
   RunSignal,
   RunStartResult,
 } from "./types.js";
+
+export interface RunStartOptions {
+  maxAttempts?: number;
+  backoffMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_BACKOFF_MS = 5000;
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export const RUN_STARTED_MARKER = "__OPTIO_RUN_STARTED__";
 export const RUN_EXIT_MARKER = "__OPTIO_RUN_EXIT__";
@@ -419,13 +429,35 @@ export function parseRunStartedPid(output: string): number | null {
 }
 
 export class RunStartError extends Error {
+  readonly emptyOutput: boolean;
+  readonly attempts: number;
+  readonly containerStatus?: ContainerStatus;
   constructor(
     message: string,
     public readonly output: string,
+    opts: {
+      emptyOutput?: boolean;
+      attempts?: number;
+      containerStatus?: ContainerStatus;
+    } = {},
   ) {
     super(message);
     this.name = "RunStartError";
+    this.emptyOutput = opts.emptyOutput ?? false;
+    this.attempts = opts.attempts ?? 1;
+    if (opts.containerStatus !== undefined) this.containerStatus = opts.containerStatus;
   }
+}
+
+export function isTransientRunStartError(err: unknown): err is RunStartError {
+  return err instanceof RunStartError && err.emptyOutput;
+}
+
+function describeContainerStatus(status: ContainerStatus): string {
+  const parts: string[] = [status.state];
+  if (status.reason) parts.push(status.reason);
+  if (status.exitCode !== undefined) parts.push(`exitCode ${status.exitCode}`);
+  return `container ${parts.join(" ")}`;
 }
 
 /**
@@ -456,27 +488,72 @@ export class RunDeliverError extends Error {
  */
 export const execRunProtocol = {
   async startRun(
-    rt: Pick<ContainerRuntime, "exec">,
+    rt: Pick<ContainerRuntime, "exec"> & { status?: ContainerRuntime["status"] },
     handle: ContainerHandle,
     input: { script: string; initialStdin: string },
+    opts: RunStartOptions = {},
   ): Promise<RunStartResult> {
     const stdin = Buffer.from(input.initialStdin, "utf8");
     const payload = Buffer.from(startRunPayload(input.script, stdin.length), "utf8");
-    const session = await rt.exec(handle, ["bash", "-c", startRunBootstrap(payload.length)], {
-      tty: false,
-    });
-    const collected = Promise.all([collect(session.stdout), collect(session.stderr)]);
-    feedStdin(session, Buffer.concat([payload, stdin]));
-    const [stdout, stderr] = await collected;
-    const pid = parseRunStartedPid(stdout);
-    if (pid === null) {
-      const output = [stdout, stderr].filter(Boolean).join("\n");
-      throw new RunStartError(
-        `the run's start script ended without launching the agent:\n${output.trim().split("\n").slice(-20).join("\n")}`,
-        output,
-      );
+    const maxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    const backoffMs = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
+    const sleep = opts.sleep ?? defaultSleep;
+    let lastExecError: unknown = null;
+    let lastOutput = "";
+    async function oneAttempt(): Promise<{ stdout: string; stderr: string }> {
+      const session = await rt.exec(handle, ["bash", "-c", startRunBootstrap(payload.length)], {
+        tty: false,
+      });
+      const collected = Promise.all([collect(session.stdout), collect(session.stderr)]);
+      feedStdin(session, Buffer.concat([payload, stdin]));
+      const [stdout, stderr] = await collected;
+      return { stdout, stderr };
     }
-    return { pid, output: stdout.replace(new RegExp(`${RUN_STARTED_MARKER}:\\d+\\n?`), "") };
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let stdout = "";
+      let stderr = "";
+      let execFailed = false;
+      try {
+        ({ stdout, stderr } = await oneAttempt());
+      } catch (err) {
+        execFailed = true;
+        lastExecError = err;
+        lastOutput = "";
+      }
+      if (!execFailed) {
+        const pid = parseRunStartedPid(stdout);
+        if (pid !== null) {
+          return {
+            pid,
+            output: stdout.replace(new RegExp(`${RUN_STARTED_MARKER}:\\d+\\n?`), ""),
+          };
+        }
+        const output = [stdout, stderr].filter(Boolean).join("\n");
+        lastOutput = output;
+        if (output.trim() !== "") {
+          throw new RunStartError(
+            `the run's start script ended without launching the agent:\n${output.trim().split("\n").slice(-20).join("\n")}`,
+            output,
+            { emptyOutput: false, attempts: attempt },
+          );
+        }
+      }
+      if (attempt < maxAttempts) await sleep(backoffMs);
+    }
+    let containerStatus: ContainerStatus | undefined;
+    try {
+      containerStatus = rt.status ? await rt.status(handle) : undefined;
+    } catch {
+      containerStatus = undefined;
+    }
+    const execDetail = lastExecError ? `: ${lastExecError instanceof Error ? lastExecError.message : String(lastExecError)}` : "";
+    const statusDetail = containerStatus ? `; ${describeContainerStatus(containerStatus)}` : "";
+    const tail = lastOutput.trim() ? `\n${lastOutput.trim().split("\n").slice(-20).join("\n")}` : "";
+    throw new RunStartError(
+      `the run's start script ended without launching the agent after ${maxAttempts} attempts with empty output${execDetail}; ...${tail}${statusDetail}`,
+      lastOutput,
+      { emptyOutput: true, attempts: maxAttempts, containerStatus },
+    );
   },
 
   async attachRun(

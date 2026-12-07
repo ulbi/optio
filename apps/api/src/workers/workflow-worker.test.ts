@@ -100,7 +100,9 @@ import {
   jobRunOutput,
   renderJobInput,
   renderWorkflowPrompt,
+  shouldRetryWorkflowProvisioning,
 } from "./workflow-worker.js";
+import { RunStartError } from "@optio/container-runtime";
 
 describe("renderWorkflowPrompt", () => {
   it("replaces param variables in the template", () => {
@@ -223,5 +225,23 @@ describe("jobRunOutput", () => {
     expect(jobRunOutput({ summary: "half\u0000done" })).toEqual({ summary: "half\uFFFDdone" });
     expect(jobRunOutput({ summary: "clean" })).toEqual({ summary: "clean" });
     expect(jobRunOutput({})).toEqual({ summary: undefined });
+  });
+});
+
+describe("shouldRetryWorkflowProvisioning", () => {
+  it("retries a transient start failure even though the execution was attempted", () => {
+    const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
+    expect(shouldRetryWorkflowProvisioning(err, true, "running")).toBe(true);
+  });
+
+  it("does not retry output that proves the script ran and failed", () => {
+    const err = new RunStartError("script failed", "boom", { emptyOutput: false });
+    expect(shouldRetryWorkflowProvisioning(err, true, "running")).toBe(false);
+  });
+
+  it("still retries plain provisioning failures and refuses runs in other states", () => {
+    expect(shouldRetryWorkflowProvisioning(new Error("boom"), false, "running")).toBe(true);
+    const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
+    expect(shouldRetryWorkflowProvisioning(err, true, "queued")).toBe(false);
   });
 });

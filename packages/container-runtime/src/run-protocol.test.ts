@@ -468,6 +468,192 @@ describe("execRunProtocol", () => {
     });
   });
 
+  it("startRun retries an empty-output start three times before giving up", async () => {
+    const { rt, calls } = stubExec((_cmd, s) => {
+      setImmediate(() => {
+        s.stdoutW.end("");
+        s.stderrW.end("");
+      });
+    });
+    const sleeps: number[] = [];
+    await expect(
+      execRunProtocol.startRun(rt, HANDLE, { script: "exit 0", initialStdin: "" }, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(RunStartError);
+      const e = err as RunStartError & { emptyOutput?: boolean; attempts?: number };
+      expect(e.emptyOutput).toBe(true);
+      expect(e.attempts).toBe(3);
+      return true;
+    });
+    expect(calls).toHaveLength(3);
+    expect(sleeps).toEqual([5000, 5000]);
+  });
+
+  it("startRun succeeds when a retry after empty output starts the agent", async () => {
+    let n = 0;
+    const { rt, calls } = stubExec((_cmd, s) => {
+      n += 1;
+      setImmediate(() => {
+        if (n < 3) {
+          s.stdoutW.end("");
+          s.stderrW.end("");
+        } else {
+          s.stdoutW.end(`${RUN_STARTED_MARKER}:777\n`);
+          s.stderrW.end("");
+        }
+      });
+    });
+    const result = await execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
+      sleep: async () => {},
+    });
+    expect(result.pid).toBe(777);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("startRun does not retry output that proves the script ran and failed", async () => {
+    const { rt, calls } = stubExec((_cmd, s) => {
+      s.stdoutW.end("[optio] ERROR: repo not ready\n");
+      s.stderrW.end("bash: git: not found\n");
+    });
+    await expect(
+      execRunProtocol.startRun(rt, HANDLE, { script: "exit 1", initialStdin: "" }, {
+        sleep: async () => {},
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(RunStartError);
+      expect((err as RunStartError & { emptyOutput?: boolean }).emptyOutput).toBe(false);
+      return true;
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("startRun retries when the exec itself fails, then succeeds", async () => {
+    let n = 0;
+    const { rt, calls } = stubExec((_cmd, s) => {
+      n += 1;
+      setImmediate(() => {
+        if (n < 3) {
+          s.stdoutW.destroy(new Error("pod not found"));
+          s.stderrW.end();
+        } else {
+          s.stdoutW.end(`${RUN_STARTED_MARKER}:555\n`);
+          s.stderrW.end();
+        }
+      });
+    });
+    const result = await execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
+      sleep: async () => {},
+    });
+    expect(result.pid).toBe(555);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("startRun reports the failed exec after all attempts are gone", async () => {
+    const { rt, calls } = stubExec((_cmd, s) => {
+      setImmediate(() => {
+        s.stdoutW.destroy(new Error("connection reset by peer"));
+        s.stderrW.end();
+      });
+    });
+    await expect(
+      execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
+        sleep: async () => {},
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(RunStartError);
+      expect((err as Error).message).toContain("connection reset by peer");
+      expect((err as RunStartError & { emptyOutput?: boolean }).emptyOutput).toBe(true);
+      return true;
+    });
+    expect(calls).toHaveLength(3);
+  });
+
+  it("startRun's empty-output failure names the container state", async () => {
+    const { rt } = stubExec((_cmd, s) => {
+      setImmediate(() => {
+        s.stdoutW.end("");
+        s.stderrW.end("");
+      });
+    });
+    const withStatus = {
+      ...rt,
+      status: async () => ({
+        state: "running" as const,
+        reason: "CrashLoopBackOff",
+        exitCode: 1,
+      }),
+    };
+    await expect(
+      execRunProtocol.startRun(withStatus, HANDLE, { script: "true", initialStdin: "" }, {
+        sleep: async () => {},
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(RunStartError);
+      const msg = (err as Error).message;
+      expect(msg).toContain("CrashLoopBackOff");
+      expect(msg).toContain("running");
+      expect(msg).toContain("exitCode 1");
+      expect((err as RunStartError & { attempts?: number }).attempts).toBe(3);
+      return true;
+    });
+  });
+
+  it("startRun still fails with RunStartError when the container state cannot be read", async () => {
+    const { rt } = stubExec((_cmd, s) => {
+      setImmediate(() => {
+        s.stdoutW.end("");
+        s.stderrW.end("");
+      });
+    });
+    const withStatus = {
+      ...rt,
+      status: async () => {
+        throw new Error("api server unreachable");
+      },
+    };
+    await expect(
+      execRunProtocol.startRun(withStatus, HANDLE, { script: "true", initialStdin: "" }, {
+        sleep: async () => {},
+      }),
+    ).rejects.toBeInstanceOf(RunStartError);
+  });
+
+  it("two concurrent starts keep their own attempts when one pod vanishes mid-retry", async () => {
+    let flaky = 0;
+    const rt = {
+      async exec(_h: ContainerHandle, _command: string[]): Promise<ExecSession> {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const stdin = new Writable({
+          write: (_c: Buffer, _e, cb) => cb(),
+          final: (cb) => cb(),
+        });
+        setImmediate(() => {
+          flaky += 1;
+          if (flaky % 2 === 1 && flaky <= 3) {
+            stdout.destroy(new Error("pod gone"));
+            stderr.end();
+            return;
+          }
+          stdout.end(`${RUN_STARTED_MARKER}:999\n`);
+          stderr.end();
+        });
+        return { stdin, stdout, stderr, resize: () => {}, close: () => {} };
+      },
+    };
+    const opts = { sleep: async () => {} };
+    const [a, b] = await Promise.all([
+      execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, opts),
+      execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, opts),
+    ]);
+    expect(a.pid).toBe(999);
+    expect(b.pid).toBe(999);
+  });
+
   it("attachRun streams stdout as the output and resolves the exit from the stderr marker", async () => {
     const { rt, calls } = stubExec((_cmd, s) => {
       s.stdoutW.write('{"seq":1}\n');
