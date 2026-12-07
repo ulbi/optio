@@ -1002,6 +1002,13 @@
       "when": 1796000000000,
       "tag": "1796000000_task_obligations",
       "breakpoints": true
+    },
+    {
+      "idx": 143,
+      "version": "7",
+      "when": 1796000100000,
+      "tag": "1796000100_mcp_server_http_transport",
+      "breakpoints": true
     }
   ]
 }
