@@ -1298,6 +1298,29 @@ describe("the task start script (the run protocol)", () => {
     }
   });
 
+  it("registers the credential helper before the first fetch (#811)", () => {
+    const script = buildTaskStartScript(taskId, env, agent, { runToken: "tok" });
+    const fetch = "git fetch origin";
+    const atFetch = script.indexOf(fetch);
+    // The helper is recorded in the clone's shared config (every config view of
+    // the exec user sees it) and verified there before the fetch runs.
+    const register =
+      "git config --file /workspace/repo/.git/config --replace-all credential.helper '/usr/local/bin/optio-git-credential'";
+    expect(script).toContain(register);
+    expect(script.indexOf(register)).toBeLessThan(atFetch);
+    const verify =
+      "[ \"$(git config --file /workspace/repo/.git/config --get-all credential.helper)\" = '/usr/local/bin/optio-git-credential' ] || { echo \"[optio] ERROR: credential helper not configured; refusing to fetch without credentials\" >&2; exit 1; }";
+    expect(script).toContain(verify);
+    expect(script.indexOf(verify)).toBeLessThan(atFetch);
+  });
+
+  it("still registers the helper behind its env and binary checks, never without them", () => {
+    const script = buildTaskStartScript(taskId, env, agent, { runToken: "tok" });
+    expect(script).toContain(
+      "if [ -n \"${OPTIO_GIT_CREDENTIAL_URL:-}\" ] && [ -f /usr/local/bin/optio-git-credential ]; then",
+    );
+  });
+
   it("a same-pod retry resets the worktree", () => {
     const script = buildTaskStartScript(taskId, env, agent, { resetWorktree: true });
     expect(script).toContain("[optio] Resetting existing worktree for retry...");
