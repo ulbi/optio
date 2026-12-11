@@ -425,7 +425,7 @@ export async function claimTransitionIn(
 type WrittenTransition = Awaited<ReturnType<typeof writeTransition>>;
 
 /** The read, validation, CAS update and event row of a transition. */
-async function writeTransition(
+export async function writeTransition(
   exec: TransitionExecutor,
   id: string,
   toState: TaskState,
@@ -544,7 +544,7 @@ async function writeTransition(
  * What follows a committed transition: metrics, the state event, linked
  * issue, webhooks, notifications, dependents, kills, and the reconciler.
  */
-async function announceTransition(written: WrittenTransition) {
+export async function announceTransition(written: WrittenTransition) {
   const { id, task, currentState, toState, trigger, updatedTask } = written;
   const updated = [updatedTask];
 

@@ -7,6 +7,7 @@ vi.mock("../db/client.js", () => ({
     insert: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
+    transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
   },
 }));
 
@@ -38,7 +39,10 @@ vi.mock("../db/schema.js", () => ({
   taskObligations: {
     id: "taskObligations.id",
     taskId: "taskObligations.taskId",
+    kind: "taskObligations.kind",
+    childRef: "taskObligations.childRef",
     state: "taskObligations.state",
+    closedAt: "taskObligations.closedAt",
   },
 }));
 
@@ -441,6 +445,35 @@ describe("subtask-service", () => {
   });
 
   describe("onSubtaskComplete", () => {
+    it("closes the subtask's obligation and bumps only subagent_completions", async () => {
+      vi.mocked(taskService.getTask).mockResolvedValueOnce({
+        id: "s-1",
+        parentTaskId: "parent-1",
+        taskType: "child",
+        state: "completed",
+      } as any);
+
+      (db.select as any) = vi.fn().mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockResolvedValue([]),
+        }),
+      });
+
+      const updates: unknown[] = [];
+      (db.update as any) = vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((vals: unknown) => {
+          updates.push(vals);
+          return { where: vi.fn().mockResolvedValue(undefined) };
+        }),
+      });
+      (db.transaction as any) = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db));
+
+      await onSubtaskComplete("s-1");
+
+      const keys = updates.map((v) => Object.keys(v as object)[0]).sort();
+      expect(keys).toEqual(["state", "subagentCompletions"]);
+    });
+
     it("does nothing when subtask has no parent", async () => {
       vi.mocked(taskService.getTask).mockResolvedValue({
         id: "s-1",

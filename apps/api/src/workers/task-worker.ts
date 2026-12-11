@@ -1070,7 +1070,9 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       for (const entry of entries) activity.mark(entry.type);
       for (const entry of entries)
         if (entry.type === "tool_use")
-          void recordToolCall(db, taskId, entry.metadata?.toolName);
+          void recordToolCall(db, taskId, entry.metadata?.toolName).catch((err) =>
+            log.warn({ err }, "Failed to record tool call"),
+          );
     },
     publish: (row) => taskService.publishTaskLogRow(taskId, row),
     async onChunk() {

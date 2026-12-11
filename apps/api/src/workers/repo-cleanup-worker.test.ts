@@ -191,7 +191,30 @@ vi.mock("../services/event-bus.js", () => ({
   publishEvent: (...args: unknown[]) => mockPublishEvent(...args),
 }));
 
+const mockStaleTransition = vi.fn().mockResolvedValue(false);
 const mockCleanupExpiredSessions = vi.fn().mockResolvedValue(0);
+
+vi.mock("../services/stale-transition-service.js", () => ({
+  tryStaleTransition: (...args: unknown[]) => mockStaleTransition(...args),
+}));
+
+vi.mock("../services/zombie-cleanup-service.js", () => ({
+  cleanupZombieWorkflowRuns: vi.fn().mockResolvedValue(0),
+  cleanupOrphanedRepoTasks: vi.fn().mockResolvedValue(0),
+}));
+
+vi.mock("../services/workflow-pool-service.js", () => ({
+  reconcileActiveRunCounts: vi.fn().mockResolvedValue(0),
+  cleanupIdleWorkflowPods: vi.fn().mockResolvedValue(0),
+}));
+
+vi.mock("../services/persistent-agent-pool-service.js", () => ({
+  cleanupIdlePersistentAgentPods: vi.fn().mockResolvedValue(0),
+}));
+
+vi.mock("../services/run-home-sweep-service.js", () => ({
+  sweepFinishedRunHomes: vi.fn().mockResolvedValue(0),
+}));
 
 vi.mock("../services/session-service.js", () => ({
   cleanupExpiredSessions: (...args: unknown[]) => mockCleanupExpiredSessions(...args),
@@ -312,6 +335,7 @@ beforeEach(() => {
   mockListRepoPods.mockReset().mockResolvedValue([]);
   mockDeletePod.mockReset().mockResolvedValue(undefined);
   mockCleanupExpiredSessions.mockReset().mockResolvedValue(0);
+  mockStaleTransition.mockReset().mockResolvedValue(true);
   mockTaskQueueAdd.mockReset().mockResolvedValue(undefined);
   mockPublishEvent.mockReset().mockResolvedValue(undefined);
   mockGetStallThreshold.mockReset().mockReturnValue(300_000);
@@ -967,13 +991,18 @@ describe("repo-cleanup-worker", () => {
           updatedAt: new Date(Date.now() - 700_000).toISOString(),
         });
         selectResults = [[], [task]];
+        mockStaleTransition.mockImplementationOnce(async (_taskId, _to, _baseline, _message, before) => {
+          await before?.(_taskId);
+          return true;
+        });
         await processorFn();
         expect(mockUpdateWorktree).toHaveBeenCalledWith("uncertain", "preserved");
-        expect(mockTransitionTask).toHaveBeenCalledWith(
+        expect(mockStaleTransition).toHaveBeenCalledWith(
           "uncertain",
           state === "running" ? TaskState.NEEDS_ATTENTION : TaskState.FAILED,
-          "stale_recovery_required",
+          expect.anything(),
           expect.stringContaining("inspect"),
+          expect.any(Function),
         );
         expect(mockKillOrphanedAgent).not.toHaveBeenCalled();
         expect(mockTaskQueueAdd).not.toHaveBeenCalled();
