@@ -18,6 +18,26 @@ const fakePods = vi.hoisted(() => ({
   execScripts: [] as string[],
   // Runs between the sweep's read of a task and its claim of the removal.
   beforeClaim: null as null | ((taskId: string) => Promise<void>),
+  // Runs between the sweep's fresh read of a stale candidate and its transition.
+  beforeStaleTransition: null as null | ((taskId: string) => Promise<void>),
+}));
+
+// Everything a committed transition announces (events, webhooks, metrics,
+// reconciler wakeups) goes through publishEvent in this path.
+const publishedEvents = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock("../services/event-bus.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../services/event-bus.js")>();
+  return {
+    ...real,
+    publishEvent: async (event: Parameters<typeof real.publishEvent>[0]) => {
+      publishedEvents.push(event as unknown as Record<string, unknown>);
+      return real.publishEvent(event);
+    },
+  };
+});
+vi.mock("../workers/webhook-worker.js", async (importOriginal) => ({
+  ...(await importOriginal()),
+  enqueueWebhookEvent: vi.fn(async () => undefined),
 }));
 vi.mock("../services/container-service.js", () => ({
   getRuntime: () => ({
@@ -66,6 +86,29 @@ vi.mock("../services/zombie-cleanup-service.js", () => ({
   cleanupOrphanedRepoTasks: async () => 0,
 }));
 vi.mock("../services/session-service.js", () => ({ cleanupExpiredSessions: async () => 0 }));
+
+vi.mock("../services/stale-transition-service.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../services/stale-transition-service.js")>();
+  const wrapped = (...args: Parameters<typeof real.tryStaleTransition>) =>
+    real.tryStaleTransition(...args);
+  (wrapped as unknown as Record<string, unknown>).__hookable_tryStaleTransition = wrapped;
+  return {
+    ...real,
+    tryStaleTransition: async (
+      taskId: string,
+      toState: Parameters<typeof real.tryStaleTransition>[1],
+      baseline: Parameters<typeof real.tryStaleTransition>[2],
+      message: Parameters<typeof real.tryStaleTransition>[3],
+      before?: Parameters<typeof real.tryStaleTransition>[4],
+    ) => {
+      const originalBefore = before;
+      return real.tryStaleTransition(taskId, toState, baseline, message, async (id) => {
+        await fakePods.beforeStaleTransition?.(id);
+        await originalBefore?.(id);
+      });
+    },
+  };
+});
 
 import { repoCleanupQueue, sweepPods } from "./repo-cleanup-worker.js";
 
@@ -132,12 +175,73 @@ describe("pod cleanup leaves Local task liveness to its daemon", () => {
   });
 });
 
+describe("stale sweep versus late obligation registration", () => {
+  afterEach(() => {
+    fakePods.beforeStaleTransition = null;
+  });
+
+  it("fails a stale run through the full transition machinery", async () => {
+    const old = new Date(Date.now() - 20 * 60_000);
+    const task = await insertTask({ state: "provisioning", updatedAt: old });
+    publishedEvents.length = 0;
+
+    await sweepPods();
+
+    const after = await getTask(task.id);
+    expect(after).toMatchObject({ state: "failed" });
+    // The CAS path publishes the same state_changed announcement transition
+    // does, so the UI/webhooks see the recovery-required failure.
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: "task:state_changed",
+        taskId: task.id,
+        toState: "failed",
+      }),
+    );
+  });
+
+  it("flags a stale run as needs_attention through the full transition machinery", async () => {
+    const old = new Date(Date.now() - 20 * 60_000);
+    const task = await insertTask({ state: "running", updatedAt: old });
+    publishedEvents.length = 0;
+
+    await sweepPods();
+
+    const after = await getTask(task.id);
+    expect(after).toMatchObject({ state: "needs_attention" });
+    expect(publishedEvents).toContainEqual(
+      expect.objectContaining({
+        type: "task:state_changed",
+        taskId: task.id,
+        toState: "needs_attention",
+      }),
+    );
+  });
+
+  it("does not mark stale a task that registers an obligation after the fresh read", async () => {
+    const old = new Date(Date.now() - 20 * 60_000);
+    const task = await insertTask({ state: "running", updatedAt: old });
+    fakePods.beforeStaleTransition = async (taskId) => {
+      if (taskId !== task.id) return;
+      const { registerSubagentObligation } = await import("../services/task-obligation-service.js");
+      await registerSubagentObligation(db, task.id, "child-late");
+    };
+
+    await sweepPods();
+
+    const { findLiveObligations } = await import("../services/task-obligation-service.js");
+    expect(await getTask(task.id)).toMatchObject({ state: "running" });
+    expect(await findLiveObligations(task.id)).toHaveLength(1);
+  });
+});
+
 describe("worktree sweep and PR review runs", () => {
   afterEach(() => {
     fakePods.repoPods.length = 0;
     fakePods.worktreeIds.length = 0;
     fakePods.execScripts.length = 0;
     fakePods.beforeClaim = null;
+    fakePods.beforeStaleTransition = null;
   });
 
   // Regression: a PR review run's worktree is keyed by the run id, which has

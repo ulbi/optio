@@ -6,9 +6,9 @@ import {
   MONOTONE_COUNTERS,
   registerObligation,
   registerSubagentObligation,
-  recordExecEvent,
-  recordExecTurn,
   closeObligationsForTask,
+  completeSubagentObligation,
+  recordToolCall,
   hasLiveObligation,
   bumpObligationCounter,
   isStaleTask,
@@ -88,29 +88,38 @@ describe("task-obligation-service pure decision helpers", () => {
     expect(update).not.toHaveBeenCalled();
   });
 
-  it("counts tool_use events as tool calls and Agent events as forks", async () => {
+  it("counts every tool call as a tool call; forks come only from obligation registration", async () => {
     const updated: unknown[] = [];
     const update = vi.fn(() => ({
       set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
     }));
     const exec = { update } as never;
-    await recordExecEvent(exec, "t-1", "tool_use", { toolName: "Bash" });
-    await recordExecEvent(exec, "t-1", "tool_use", { toolName: "Agent" });
-    await recordExecEvent(exec, "t-1", "tool_use", { toolName: "Read" });
-    await recordExecEvent(exec, "t-1", "text", undefined);
+    await recordToolCall(exec, "t-1", "Bash");
+    await recordToolCall(exec, "t-1", "Agent");
+    await recordToolCall(exec, "t-1", "Read");
     expect(update).toHaveBeenCalledTimes(3);
     const keys = updated.map((v) => Object.keys(v as object)[0]).sort();
-    expect(keys).toEqual(["subagentForks", "toolCalls", "toolCalls"]);
+    expect(keys).toEqual(["toolCalls", "toolCalls", "toolCalls"]);
   });
 
-  it("counts a finished turn as a wakeup and is idempotent-safe", async () => {
+  it("completes a subagent obligation and bumps only completions, in one transaction", async () => {
+    const updated: unknown[] = [];
     const update = vi.fn(() => ({
-      set: () => ({ where: async () => undefined }),
+      set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
     }));
-    const exec = { update } as never;
-    await recordExecTurn(exec, "t-1");
-    await recordExecTurn(exec, "t-1");
+    const seen: unknown[] = [];
+    const exec = {
+      update,
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+        seen.push(update);
+        return fn({ update });
+      }),
+    } as never;
+    await completeSubagentObligation(exec, "t-1", "child-7");
+    expect(seen).toHaveLength(1);
     expect(update).toHaveBeenCalledTimes(2);
+    const keys = updated.map((v) => Object.keys(v as object)[0]).sort();
+    expect(keys).toEqual(["state", "subagentCompletions"]);
   });
 
   it("survives concurrent counter bumps in one task", async () => {
@@ -120,8 +129,8 @@ describe("task-obligation-service pure decision helpers", () => {
     }));
     const exec = { update } as never;
     await Promise.all([
-      recordExecTurn(exec, "t-1"),
-      recordExecEvent(exec, "t-1", "tool_use", { toolName: "Bash" }),
+      recordToolCall(exec, "t-1", "Bash"),
+      recordToolCall(exec, "t-1", "Read"),
       bumpObligationCounter(exec, "t-1", "turns", 3),
     ]);
     expect(update).toHaveBeenCalledTimes(3);

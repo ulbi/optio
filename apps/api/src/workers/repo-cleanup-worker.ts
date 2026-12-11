@@ -2,8 +2,9 @@ import { isPodNotFound } from "../utils/pod-status.js";
 import { Queue, Worker } from "bullmq";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { agentPods, podHealthEvents, prReviewRuns, tasks, repos, taskObligations, workRuns } from "../db/schema.js";
-import { decideStale, readBaseline } from "../services/task-obligation-service.js";
+import { agentPods, podHealthEvents, prReviewRuns, tasks, repos } from "../db/schema.js";
+import { readBaseline } from "../services/task-obligation-service.js";
+import { tryStaleTransition } from "../services/stale-transition-service.js";
 import { deletePod } from "../services/agent-pod-pool.js";
 import {
   cleanupIdleRepoPods,
@@ -488,31 +489,16 @@ export async function sweepPods(): Promise<void> {
   for (const task of candidates) {
     try {
       const baseline = readBaseline(task);
-      const [fresh] = await db
-        .select({
-          turns: workRuns.turns,
-          toolCalls: workRuns.toolCalls,
-          inputTokens: workRuns.inputTokens,
-          outputTokens: workRuns.outputTokens,
-          consumedBytes: workRuns.consumedBytes,
-          subagentForks: workRuns.subagentForks,
-          subagentCompletions: workRuns.subagentCompletions,
-        })
-        .from(workRuns)
-        .where(eq(workRuns.id, task.id));
-      const [openRow] = await db
-        .select({ n: sql<number>`count(*)` })
-        .from(taskObligations)
-        .where(sql`${taskObligations.taskId} = ${task.id} AND ${taskObligations.state} = 'open'`);
-      const current = readBaseline({ ...(fresh ?? {}), obligationsOpen: Number(openRow?.n ?? 0) });
-      if (!decideStale(baseline, current)) continue;
-      await updateWorktreeState(task.id, "preserved");
-      await taskService.transitionTask(
+      const marked = await tryStaleTransition(
         task.id,
         task.state === "running" ? TaskState.NEEDS_ATTENTION : TaskState.FAILED,
-        "stale_recovery_required",
+        baseline,
         "Execution stopped reporting progress. Workspace preserved; inspect the process and its last results before resuming.",
+        async (taskId) => {
+          await updateWorktreeState(taskId, "preserved");
+        },
       );
+      if (!marked) continue;
     } catch (err) {
       logger.warn({ err, taskId: task.id }, "Failed to mark stale task for recovery");
     }

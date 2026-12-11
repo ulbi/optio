@@ -61,29 +61,40 @@ export async function registerSubagentObligation(
   await bumpObligationCounter(exec, taskId, "subagent_forks", 1);
 }
 
-export async function recordExecTurn(exec: ObligationExecutor, taskId: string) {
-  await bumpObligationCounter(exec, taskId, "turns", 1);
-}
-
-export async function recordExecEvent(
-  exec: ObligationExecutor,
-  taskId: string,
-  type: string,
-  metadata?: { toolName?: string },
-) {
-  if (type !== "tool_use") return;
-  if (metadata?.toolName === "Agent") {
-    await bumpObligationCounter(exec, taskId, "subagent_forks", 1);
-    return;
-  }
-  await bumpObligationCounter(exec, taskId, "tool_calls", 1);
-}
-
 export async function closeObligationsForTask(exec: ObligationExecutor, taskId: string) {
   await exec
     .update(taskObligations)
     .set({ state: "closed", closedAt: new Date() })
     .where(and(eq(taskObligations.taskId, taskId), eq(taskObligations.state, "open")));
+}
+
+export async function closeSubagentObligation(
+  exec: ObligationExecutor,
+  taskId: string,
+  childRef: string,
+) {
+  await exec
+    .update(taskObligations)
+    .set({ state: "closed", closedAt: new Date() })
+    .where(
+      and(
+        eq(taskObligations.taskId, taskId),
+        eq(taskObligations.kind, "subagent"),
+        eq(taskObligations.childRef, childRef),
+        eq(taskObligations.state, "open"),
+      ),
+    );
+}
+
+export async function completeSubagentObligation(
+  exec: ObligationExecutor & { transaction: typeof db.transaction },
+  taskId: string,
+  childRef: string,
+) {
+  await exec.transaction(async (tx) => {
+    await closeSubagentObligation(tx, taskId, childRef);
+    await bumpObligationCounter(tx, taskId, "subagent_completions", 1);
+  });
 }
 
 const COUNTER_COLUMNS: Record<
@@ -116,15 +127,7 @@ export async function recordToolCall(
   taskId: string,
   toolName: string | undefined,
 ) {
-  if (toolName === "Agent") {
-    await bumpObligationCounter(exec, taskId, "subagent_forks", 1);
-    return;
-  }
   await bumpObligationCounter(exec, taskId, "tool_calls", 1);
-}
-
-export async function recordWakeup(exec: ObligationExecutor, taskId: string) {
-  await bumpObligationCounter(exec, taskId, "turns", 1);
 }
 
 export type CounterBaseline = {

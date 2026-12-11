@@ -4,7 +4,7 @@ import { tasks } from "../db/schema.js";
 import { TaskState } from "@optio/shared";
 import * as taskService from "./task-service.js";
 import { taskQueue } from "../workers/task-worker.js";
-import { registerSubagentObligation, bumpObligationCounter } from "./task-obligation-service.js";
+import { registerSubagentObligation, completeSubagentObligation } from "./task-obligation-service.js";
 import { logger } from "../logger.js";
 
 export interface SubtaskInput {
@@ -152,7 +152,7 @@ export async function onSubtaskComplete(subtaskId: string) {
   if (!subtask?.parentTaskId) return;
 
   try {
-    await bumpObligationCounter(db, subtask.parentTaskId, "subagent_completions", 1);
+    await completeSubagentObligation(db, subtask.parentTaskId, subtaskId);
   } catch (err) {
     logger.warn({ err, parentTaskId: subtask.parentTaskId }, "Failed to count subagent completion");
   }
