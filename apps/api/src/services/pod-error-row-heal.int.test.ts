@@ -5,20 +5,33 @@
  * real pod is not running keeps today's behaviour (recover / delete path).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { agentPods } from "../db/schema.js";
+import { agentPods, podHealthEvents } from "../db/schema.js";
 
 const running = new Set<string>();
 let apiDown = false;
+let midStatusWrite: ((name: string) => Promise<void>) | null = null;
 vi.mock("./container-service.js", () => ({
   getRuntime: () => ({
     status: async (h: { name: string }) => {
       if (apiDown) throw Object.assign(new Error("Service Unavailable"), { code: 503 });
       if (!running.has(h.name)) throw Object.assign(new Error("pods not found"), { code: 404 });
+      if (midStatusWrite) {
+        const write = midStatusWrite;
+        midStatusWrite = null;
+        await write(h.name);
+      }
       return { state: "running" };
     },
   }),
 }));
+
+vi.mock("../logger.js", () => ({
+  logger: { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { logger } from "../logger.js";
 
 import * as podPool from "./agent-pod-pool.js";
 
@@ -96,6 +109,8 @@ function pick(
 beforeEach(() => {
   running.clear();
   apiDown = false;
+  midStatusWrite = null;
+  vi.clearAllMocks();
 });
 
 describe("an error row whose real pod is running", () => {
@@ -193,5 +208,62 @@ describe("an error row while the cluster cannot be asked", () => {
 
     await expect(podPool.waitForProvisioning(row, 2_000)).rejects.toThrow("Service Unavailable");
     expect(await podPool.getPod(row.id)).toMatchObject({ state: "error" });
+  });
+});
+
+describe("healing never overwrites a foreign transition", () => {
+  it("the row healed meanwhile with another writer's errorMessage: no stomp, no new pod", async () => {
+    const k = nextKey();
+    const row = await errorRow(k);
+    const c = creator(k);
+    midStatusWrite = async () => {
+      await db
+        .update(agentPods)
+        .set({ state: "ready", errorMessage: "another writer's message" })
+        .where(eq(agentPods.id, row.id));
+    };
+
+    const picked = await pick(k, {}, c);
+
+    expect(picked.id).toBe(row.id);
+    expect(picked.state).toBe("ready");
+    expect(picked.errorMessage).toBe("another writer's message");
+    expect(await podPool.getPod(row.id)).toMatchObject({
+      state: "ready",
+      errorMessage: "another writer's message",
+    });
+    expect(c.created).toEqual([]);
+  });
+});
+
+describe("healing is recorded", () => {
+  it("a healed row gets a pod health event and a stdout log with pod and row context", async () => {
+    const k = nextKey();
+    const row = await errorRow(k);
+
+    await pick(k);
+
+    const events = await db
+      .select()
+      .from(podHealthEvents)
+      .where(eq(podHealthEvents.repoPodId, row.id));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      repoPodId: row.id,
+      repoUrl: k,
+      eventType: "healthy",
+      podName: row.podName,
+      message: "Pod recovered",
+    });
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        podId: row.id,
+        podName: row.podName,
+        pool: "repo",
+        poolKey: k,
+        state: "ready",
+      }),
+      expect.stringContaining("Pod recovered"),
+    );
   });
 });

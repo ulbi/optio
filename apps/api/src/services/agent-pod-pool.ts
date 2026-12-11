@@ -11,11 +11,13 @@ import { isPodNotFound } from "../utils/pod-status.js";
 import { and, asc, eq, lt, sql } from "drizzle-orm";
 import { parseIntEnv, type ContainerHandle } from "@optio/shared";
 import { db } from "../db/client.js";
-import { agentPods } from "../db/schema.js";
+import { agentPods, podHealthEvents } from "../db/schema.js";
 import { getRuntime } from "./container-service.js";
 import { logger } from "../logger.js";
 import { isUniqueViolation } from "../utils/db-errors.js";
 import { preservedWorktreeRetentionMs } from "./preserved-worktree-retention.js";
+import { recordPodHealthEvent } from "../telemetry/metrics.js";
+import { emitPodHealthEventLog } from "../telemetry/logs.js";
 
 export type PodPool = "repo" | "standalone" | "persistent-agent";
 export type AgentPod = typeof agentPods.$inferSelect;
@@ -239,6 +241,10 @@ export async function pickPod(
     } else if (pod.state === "error") {
       const healed = await healErrorRow(pod);
       if (healed) return (await take(healed)) ?? pickAgain();
+      const fresh = await getPod(pod.id);
+      if (fresh && fresh.state === "ready" && fresh.podName && (await isRunning(fresh))) {
+        return (await take(fresh)) ?? pickAgain();
+      }
       if (pod.managedBy === "statefulset") {
         const restored = await restoreIfGone(pod);
         if (restored) return (await take(restored)) ?? pickAgain();
@@ -310,9 +316,30 @@ async function healErrorRow(pod: AgentPod): Promise<AgentPod | null> {
   const [row] = await db
     .update(agentPods)
     .set({ state: "ready", errorMessage: null, updatedAt: new Date() })
-    .where(eq(agentPods.id, pod.id))
+    .where(and(eq(agentPods.id, pod.id), eq(agentPods.state, "error")))
     .returning();
-  return row ?? null;
+  if (!row) return null;
+  await db.insert(podHealthEvents).values({
+    repoPodId: row.id,
+    repoUrl: row.poolKey,
+    eventType: "healthy",
+    podName: row.podName,
+    message: "Pod recovered",
+  });
+  recordPodHealthEvent("healthy", row.poolKey);
+  emitPodHealthEventLog("healthy", row.podName ?? "unknown", row.poolKey);
+  logger.info(
+    {
+      podId: row.id,
+      podName: row.podName,
+      pool: row.pool,
+      poolKey: row.poolKey,
+      state: row.state,
+      message: "Pod recovered",
+    },
+    "Pod recovered",
+  );
+  return row;
 }
 
 /** Block until a provisioning pod is ready (or failed, or gone). */
