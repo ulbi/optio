@@ -603,12 +603,11 @@ async function buildPrReviewSnapshot(ref: RunRef): Promise<WorldSnapshot | null>
   };
   const runWithAuto: Run = { ...run, spec: specWithAuto };
 
-  const [prResult, recentAutoRereviewCount, activeRun] = await Promise.all([
+  const [prResult, activeRun] = await Promise.all([
     loadPrStatusForReview(row).catch((err) => {
       readErrors.push({ source: "pr", message: String(err) });
       return null;
     }),
-    countRecentAutoRereviews(row.id).catch(() => 0),
     loadActiveReviewRun(row.id),
   ]);
 
@@ -636,7 +635,7 @@ async function buildPrReviewSnapshot(ref: RunRef): Promise<WorldSnapshot | null>
       offPeakActive: false,
       hasReviewSubtask: false,
       maxAutoResumes: maxAutoRereviews,
-      recentAutoResumeCount: recentAutoRereviewCount,
+      recentAutoResumeCount: row.relaunchCount ?? 0,
     },
     readErrors,
     execution: activeRun ? executionOf(activeRun, activeRun.updatedAt) : null,
@@ -696,12 +695,14 @@ async function buildPrReviewStatus(row: typeof prReviews.$inferSelect): Promise<
     fileComments: row.fileComments ?? null,
     submittedAt: row.submittedAt ?? null,
     errorMessage: row.errorMessage ?? null,
+    failureCode: row.failureCode ?? null,
     controlIntent:
       row.controlIntent === "cancel" || row.controlIntent === "rereview" ? row.controlIntent : null,
     latestRunKind: (latestRun?.kind as PrReviewRunKind) ?? null,
     latestRunState: (latestRun?.state as PrReviewRunState) ?? null,
-    // Seeded downstream via settings.recentAutoResumeCount.
-    recentAutoRereviewCount: 0,
+    recentAutoRereviewCount: row.relaunchCount ?? 0,
+    relaunchCount: row.relaunchCount ?? 0,
+    relaunchNotBefore: row.relaunchNotBefore ?? null,
     reconcileBackoffUntil: row.reconcileBackoffUntil ?? null,
     reconcileAttempts: row.reconcileAttempts ?? 0,
     updatedAt: row.updatedAt,
@@ -739,23 +740,6 @@ async function loadPrStatusForReview(row: typeof prReviews.$inferSelect): Promis
     latestReviewComments: reviewResult.comments || null,
     headSha: prData.headSha ?? null,
   };
-}
-
-async function countRecentAutoRereviews(prReviewId: string): Promise<number> {
-  const [{ count }] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(prReviewEvents)
-    .where(
-      sql`${prReviewEvents.prReviewId} = ${prReviewId}
-        AND ${prReviewEvents.trigger} LIKE 'auto_rereview_%'
-        AND ${prReviewEvents.createdAt} > COALESCE(
-          (SELECT MAX(e2.created_at) FROM pr_review_events e2
-           WHERE e2.pr_review_id = ${prReviewId}
-           AND e2.trigger IN ('user_rereview', 'user_submit', 'user_relaunch', 'user_cancel')),
-          '1970-01-01'::timestamptz
-        )`,
-    );
-  return Number(count);
 }
 
 // ── Persistent Agent snapshot ──────────────────────────────────────────────

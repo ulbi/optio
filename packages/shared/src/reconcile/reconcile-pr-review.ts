@@ -1,4 +1,4 @@
-import { PrReviewState } from "../types/pr-review.js";
+import { PrReviewState, decideRelaunch, isTransientRunStartFailureCode } from "../types/pr-review.js";
 import type { PrReviewAction, PrReviewRunStatus, WorldSnapshot } from "./types.js";
 import { readExecution } from "./attachment.js";
 
@@ -317,19 +317,22 @@ function decideFailed(snapshot: WorldSnapshot): PrReviewAction {
   if (snapshot.run.kind !== "pr-review") return { kind: "noop", reason: "wrong_kind" };
   const spec = snapshot.run.spec;
   const status = snapshot.run.status;
-  const transient = status.errorMessage?.startsWith("RunStartError") ?? false;
-  if (
-    transient &&
-    spec.origin === "auto" &&
-    !spec.userEngaged &&
-    status.recentAutoRereviewCount < spec.maxAutoRereviews
-  ) {
-    return {
-      kind: "launchReviewRun",
-      runKind: "rereview",
-      trigger: "auto_relaunch_transient_start_failure",
-      reason: "failed_transient_start_relaunch",
-    };
+  const transient = isTransientRunStartFailureCode(status.failureCode);
+  if (transient && spec.origin === "auto" && !spec.userEngaged) {
+    const decision = decideRelaunch(
+      { relaunchCount: status.relaunchCount, relaunchNotBefore: status.relaunchNotBefore },
+      snapshot.now,
+      spec.maxAutoRereviews,
+    );
+    if (decision.allow) {
+      return {
+        kind: "launchReviewRun",
+        runKind: "rereview",
+        trigger: "auto_relaunch_transient_start_failure",
+        reason: "failed_transient_start_relaunch",
+      };
+    }
+    return { kind: "noop", reason: `failed_${decision.reason}` };
   }
   return { kind: "noop", reason: "failed_awaiting_retry" };
 }

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { RunStartError } from "@optio/container-runtime";
-import { transientStartRetry } from "./pr-review-worker.js";
+import {
+  TRANSIENT_RUN_START_FAILURE_CODE,
+  failedRunTransition,
+  transientStartRetry,
+} from "./pr-review-worker.js";
 
 const MAX = 3;
 
@@ -26,6 +30,23 @@ describe("transientStartRetry", () => {
     expect(transientStartRetry(new Error("database down"), 0, MAX)).toEqual({
       requeue: false,
       nextAttempts: 0,
+    });
+  });
+});
+
+describe("failedRunTransition", () => {
+  it("records the structured failure code for a transient start failure", () => {
+    const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
+    expect(failedRunTransition(err, "RunStartError: empty")).toEqual({
+      errorMessage: "RunStartError: empty",
+      failureCode: TRANSIENT_RUN_START_FAILURE_CODE,
+    });
+  });
+
+  it("records no failure code for an unrelated error", () => {
+    expect(failedRunTransition(new Error("database down"), "Error: database down")).toEqual({
+      errorMessage: "Error: database down",
+      failureCode: null,
     });
   });
 });

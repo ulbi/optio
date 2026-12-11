@@ -19,10 +19,11 @@ import { Queue, Worker } from "bullmq";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { repos, prReviews } from "../db/schema.js";
-import { parseIntEnv, parseRepoUrl, PrReviewState } from "@optio/shared";
+import { decideRelaunch, parseIntEnv, parseRepoUrl, PrReviewState } from "@optio/shared";
 import { getGitPlatformForRepo } from "../services/git-token-service.js";
 import {
   launchPrReview,
+  relaunchFailedReview,
   isOptioAuthoredPr,
   preferredReview,
 } from "../services/pr-review-service.js";
@@ -176,11 +177,18 @@ export async function sweepExternalPrs(): Promise<void> {
               !existing.userEngaged &&
               (!pr.headSha || pr.headSha === existing.headSha)
             ) {
-              await launchPrReview({
+              const maxAutoRereviews =
+                repo.maxAutoResumes ?? parseIntEnv("OPTIO_MAX_AUTO_RESUMES", 10);
+              const decision = decideRelaunch(
+                { relaunchCount: existing.relaunchCount ?? 0, relaunchNotBefore: existing.relaunchNotBefore ?? null },
+                new Date(),
+                maxAutoRereviews,
+              );
+              if (!decision.allow) continue;
+              await relaunchFailedReview({
                 prUrl: pr.url,
-                workspaceId: repo.workspaceId ?? undefined,
-                origin: "auto",
                 seenVersion: existing.updatedAt,
+                maxAutoRereviews,
               });
               continue;
             }

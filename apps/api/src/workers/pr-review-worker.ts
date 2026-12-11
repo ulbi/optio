@@ -78,6 +78,8 @@ import { buildInitialClaudeStreamMessage } from "../services/pooled-agent-comman
 import { buildAgentCommand } from "./task-worker.js";
 import { isTransientRunStartError, RunStartError } from "@optio/container-runtime";
 
+export const TRANSIENT_RUN_START_FAILURE_CODE = "run_start_empty_output";
+
 const MAX_TRANSIENT_START_ATTEMPTS = 3;
 
 export function transientStartRetry(
@@ -88,6 +90,16 @@ export function transientStartRetry(
   if (!isTransientRunStartError(err)) return { requeue: false, nextAttempts: startAttempts };
   if (startAttempts >= maxStartAttempts) return { requeue: false, nextAttempts: startAttempts };
   return { requeue: true, nextAttempts: startAttempts + 1 };
+}
+
+export function failedRunTransition(
+  err: unknown,
+  msg: string,
+): { errorMessage: string; failureCode: string | null } {
+  return {
+    errorMessage: msg,
+    failureCode: isTransientRunStartError(err) ? TRANSIENT_RUN_START_FAILURE_CODE : null,
+  };
 }
 
 const bullmqOpts = getBullMQOptions();
@@ -603,6 +615,10 @@ export function startPrReviewWorker() {
           );
           const decision = transientStartRetry(err, attempts);
           if (decision.requeue) {
+            const [beforeRequeue] = await db
+              .select({ state: prReviewRuns.state })
+              .from(prReviewRuns)
+              .where(eq(prReviewRuns.id, runId));
             const [requeued] = await db
               .update(prReviewRuns)
               .set({
@@ -620,7 +636,7 @@ export function startPrReviewWorker() {
                 type: "pr_review_run:state_changed",
                 prReviewId: run.prReviewId,
                 runId,
-                fromState: PrReviewRunState.PROVISIONING,
+                fromState: (beforeRequeue?.state as PrReviewRunState) ?? PrReviewRunState.PROVISIONING,
                 toState: PrReviewRunState.QUEUED,
                 timestamp: new Date().toISOString(),
               });
@@ -638,13 +654,15 @@ export function startPrReviewWorker() {
           }
         }
         // Only while the run is still active: a cancel stands.
-        await transitionRunFromActive(runId, PrReviewRunState.FAILED, { errorMessage: msg }).catch(
+        const failure = failedRunTransition(err, msg);
+        await transitionRunFromActive(runId, PrReviewRunState.FAILED, { errorMessage: failure.errorMessage }).catch(
           () => null,
         );
         if (run.kind !== "chat" && !(await reviewIsCancelled(run.prReviewId))) {
           await prReviewService
             .transitionPrReview(run.prReviewId, PrReviewState.FAILED, "worker_exception", {
-              message: msg,
+              message: failure.errorMessage,
+              failureCode: failure.failureCode,
               runId,
             })
             .catch(() => {});

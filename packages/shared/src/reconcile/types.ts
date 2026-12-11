@@ -187,12 +187,15 @@ export interface PrReviewRunStatus {
   fileComments: PrReviewFileComment[] | null;
   submittedAt: Date | null;
   errorMessage: string | null;
+  failureCode: string | null;
   controlIntent: PrReviewControlIntent | null;
   /** Latest active/completed run's kind, for decision context. */
   latestRunKind: PrReviewRunKind | null;
   latestRunState: PrReviewRunState | null;
-  /** Count of auto_rereview_* events since the last manual action. */
+  /** Persistent auto-relaunch count; reset only on head change or manual trigger. */
   recentAutoRereviewCount: number;
+  relaunchCount: number;
+  relaunchNotBefore: Date | null;
   reconcileBackoffUntil: Date | null;
   reconcileAttempts: number;
   updatedAt: Date;
