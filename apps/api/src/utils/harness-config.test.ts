@@ -1,5 +1,6 @@
 import { piMcpJson } from "./harness-config.js";
-import { describe, expect, it } from "vitest";
+import { resetSkippedHttpServerNoticesForTest } from "./codex-config.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import {
   carriesEnv,
@@ -163,6 +164,50 @@ describe("renderers", () => {
     expect(Object.keys(cursor.mcpServers)).toEqual(["docs"]);
     const pi = JSON.parse(piMcpJson(mixed));
     expect(Object.keys(pi.mcpServers)).toEqual(["docs"]);
+  });
+});
+
+describe("http servers skipped by stdio-only harnesses", () => {
+  beforeEach(() => {
+    resetSkippedHttpServerNoticesForTest();
+  });
+  it("warns per harness, naming the skipped http servers, then goes quiet", () => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mixed = {
+      docs: servers.docs,
+      wiki: { type: "http", url: "https://wiki.example.com/mcp" },
+    } as never;
+
+    geminiSettingsJson({}, mixed);
+    opencodeConfigJson(mixed);
+    cursorMcpJson(mixed);
+    piMcpJson(mixed);
+    copilotMcpConfigJson(mixed);
+    const lines = log.mock.calls.map((c) => String(c[0]));
+
+    expect(lines).toHaveLength(5);
+    expect(lines.some((l) => l.includes("wiki") && l.includes("Gemini"))).toBe(true);
+    expect(lines.some((l) => l.includes("wiki") && l.includes("OpenCode"))).toBe(true);
+
+    geminiSettingsJson({}, mixed);
+    expect(log.mock.calls.map((c) => String(c[0]))).toHaveLength(6);
+    expect(log.mock.calls.filter((c) => String(c[0]).includes("Gemini"))).toHaveLength(2);
+    geminiSettingsJson({}, mixed);
+    geminiSettingsJson({}, mixed);
+    expect(log.mock.calls.map((c) => String(c[0]))).toHaveLength(6);
+    log.mockRestore();
+  });
+
+  it("stays silent when every server is stdio", () => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    geminiSettingsJson({}, servers);
+    opencodeConfigJson(servers);
+    cursorMcpJson(servers);
+    piMcpJson(servers);
+    copilotMcpConfigJson(servers);
+    const calls = log.mock.calls.length;
+    log.mockRestore();
+    expect(calls).toBe(0);
   });
 });
 

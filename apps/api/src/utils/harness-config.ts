@@ -45,7 +45,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { shellQuote } from "@optio/shared";
 import { opencodeHeadlessEnabled, opencodeHeadlessPermission } from "@optio/agent-adapters";
-import type { CodexMcpServer } from "./codex-config.js";
+import { warnSkippedHttpServers, type CodexMcpServer } from "./codex-config.js";
 
 /** An MCP server as `.mcp.json` carries it (stdio only). */
 type McpStdioServer = CodexMcpServer;
@@ -132,6 +132,7 @@ const withEnv = <T extends object>(base: T, env: Record<string, string> | undefi
  * without a confirmation the headless run could never answer.
  */
 export function geminiSettingsJson(base: Record<string, unknown>, servers: Servers): string {
+  warnSkippedHttpServers("Gemini", servers);
   const mcpServers: Record<string, unknown> = {};
   for (const [name, s] of Object.entries(servers)) {
     if (!isStdio(s)) continue;
@@ -148,6 +149,7 @@ export function geminiSettingsJson(base: Record<string, unknown>, servers: Serve
  * run gets the permissions (services/opencode-run-setup.ts).
  */
 export function opencodeConfigJson(servers: Servers): string {
+  warnSkippedHttpServers("OpenCode", servers);
   const mcp: Record<string, unknown> = {};
   for (const [name, s] of Object.entries(servers)) {
     if (!isStdio(s)) continue;
@@ -176,6 +178,7 @@ export function opencodeConfigJson(servers: Servers): string {
 
 /** Cursor's `.cursor/mcp.json`. */
 export function cursorMcpJson(servers: Servers): string {
+  warnSkippedHttpServers("Cursor", servers);
   const mcpServers: Record<string, unknown> = {};
   for (const [name, s] of Object.entries(servers)) {
     if (!isStdio(s)) continue;
@@ -186,6 +189,7 @@ export function cursorMcpJson(servers: Servers): string {
 
 /** Pi rejects punctuation/spaces and treats hyphens and underscores as the same name. */
 export function piMcpJson(servers: Servers): string {
+  warnSkippedHttpServers("Pi", servers);
   const mcpServers: Record<string, unknown> = {};
   const canonical = (name: string) => name.replace(/-/g, "_");
   const bases = Object.keys(servers).map((name) => canonical(name.replace(/[^A-Za-z0-9_-]/g, "_")));
@@ -205,6 +209,7 @@ export function piMcpJson(servers: Servers): string {
 
 /** Copilot's MCP config, every tool of every server enabled. */
 export function copilotMcpConfigJson(servers: Servers): string {
+  warnSkippedHttpServers("Copilot", servers);
   const mcpServers: Record<string, unknown> = {};
   for (const [name, s] of Object.entries(servers)) {
     if (!isStdio(s)) continue;

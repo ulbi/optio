@@ -57,6 +57,39 @@ export function tomlKey(key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key) ? key : tomlString(key);
 }
 
+const skippedNotices = new Map<string, number>();
+
+/** Empty the skip-warning memory; a test that asserts on it starts fresh. */
+export function resetSkippedHttpServerNoticesForTest(): void {
+  skippedNotices.clear();
+}
+
+/**
+ * Say which http servers a harness that takes stdio only is leaving out.
+ * Without it the server is simply absent from the rendered config and the
+ * user never learns the run does not have the tool they think they gave it.
+ * The first two renders for one harness and set of servers say it; after
+ * that the line is one the operator has had plenty of chances to see, and
+ * the renderers run again for every run.
+ */
+export function warnSkippedHttpServers(
+  harness: string,
+  servers: Record<string, CodexMcpServer | { type: "http"; url: string }>,
+): void {
+  const skipped = Object.entries(servers)
+    .filter(([, s]) => !("command" in s))
+    .map(([name]) => name)
+    .sort();
+  if (skipped.length === 0) return;
+  const key = JSON.stringify([harness, skipped]);
+  const seen = skippedNotices.get(key) ?? 0;
+  skippedNotices.set(key, seen + 1);
+  if (seen >= 2) return;
+  console.warn(
+    `Skipping http MCP server${skipped.length === 1 ? "" : "s"} ${skipped.join(", ")} for ${harness}: this harness takes stdio servers only, so the run will not have them.`,
+  );
+}
+
 /**
  * The `config.toml` fragment declaring these MCP servers to Codex, in the
  * order given. Empty when there are none. Stdio tables only: an http server
@@ -65,6 +98,7 @@ export function tomlKey(key: string): string {
 export function codexMcpConfigToml(
   servers: Record<string, CodexMcpServer | { type: "http"; url: string }>,
 ): string {
+  warnSkippedHttpServers("Codex", servers);
   const lines: string[] = [];
   for (const [name, server] of Object.entries(servers)) {
     if (!("command" in server)) continue;

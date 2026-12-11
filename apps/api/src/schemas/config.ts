@@ -21,6 +21,7 @@ import {
   type WorkManifest,
 } from "@optio/shared";
 import { refineFeature } from "../services/feature-guard.js";
+import { refineMcpTransport } from "./mcp-transport.js";
 
 const name = z
   .string()
@@ -310,49 +311,7 @@ const McpServerSpecSchema = z
     enabled: z.boolean().optional(),
   })
   .strict()
-  .superRefine((value, ctx) => {
-    const hasHttp =
-      value.url !== undefined || value.headers !== undefined || value.transport === "http";
-    const hasStdio = ["command", "args", "installCommand"].some(
-      (f) => value[f as keyof typeof value] !== undefined,
-    );
-    if (hasHttp && hasStdio) {
-      ctx.addIssue({
-        code: "custom",
-        message:
-          "an http MCP server (url, headers) cannot also have stdio fields (command, args, installCommand)",
-        path: ["command"],
-      });
-      ctx.addIssue({
-        code: "custom",
-        message:
-          "a stdio MCP server (command, args, installCommand) cannot also have http fields (url, headers)",
-        path: ["url"],
-      });
-    }
-    if (value.transport === "http" && value.url === undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message: "an http MCP server needs a url",
-        path: ["url"],
-      });
-    }
-    if (value.transport === "stdio" && value.url !== undefined) {
-      ctx.addIssue({
-        code: "custom",
-        message:
-          "a stdio MCP server (command, args, installCommand) cannot also have http fields (url, headers)",
-        path: ["url"],
-      });
-    }
-    if (!hasHttp && !hasStdio) {
-      ctx.addIssue({
-        code: "custom",
-        message: "an MCP server needs either a command (stdio) or a url (http)",
-        path: ["command"],
-      });
-    }
-  });
+  .superRefine((value, ctx) => refineMcpTransport(value, ctx));
 
 const McpServerManifestSchema = z
   .object({ ...base("McpServer"), spec: McpServerSpecSchema })
