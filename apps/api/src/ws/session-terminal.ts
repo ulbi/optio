@@ -16,6 +16,45 @@ import { requireWsRole } from "./ws-authz.js";
 import { acceptWs, serializeWsInput } from "./ws-connection.js";
 import { isMessageWithinSizeLimit, WS_CLOSE_MESSAGE_TOO_LARGE } from "./ws-limits.js";
 
+export function buildSessionTerminalSetupScript(
+  worktreePath: string,
+  branch: string,
+  terminal?: string,
+  shellName = "",
+  sessionId = "",
+): string {
+  return [
+    "set -e",
+    'for i in $(seq 1 60); do [ -f "/workspace/.ready-$(hostname)" ] && break; sleep 1; done',
+    '[ -f "/workspace/.ready-$(hostname)" ] || { echo "Repo not ready"; exit 1; }',
+    "exec 9>/workspace/.repo-lock",
+    "flock 9",
+    "cd /workspace/repo",
+    `if [ -n "\${OPTIO_GIT_CREDENTIAL_URL:-}" ] && [ -f /usr/local/bin/optio-git-credential ]; then`,
+    `  git config --file /workspace/repo/.git/config --replace-all credential.helper '/usr/local/bin/optio-git-credential'`,
+    `  [ "$(git config --file /workspace/repo/.git/config --get-all credential.helper)" = '/usr/local/bin/optio-git-credential' ] || { echo "[optio] WARN: credential helper not configured; fetch may fail" >&2; }`,
+    `else echo "[optio] WARN: cannot set up git credential helper; fetch may fail" >&2; fi`,
+    `if ! git fetch origin; then echo "[optio] WARN: git fetch failed; continuing from local HEAD" >&2; fi`,
+    `if [ ! -d "${worktreePath}" ]; then`,
+    `  git branch -D "${branch}" 2>/dev/null || true`,
+    `  git worktree add "${worktreePath}" -b "${branch}" origin/$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo main) 2>/dev/null || git worktree add "${worktreePath}" -b "${branch}" HEAD`,
+    `fi`,
+    "flock -u 9",
+    "exec 9>&-",
+    `cd "${worktreePath}"`,
+    'export TERM=xterm-256color COLORTERM=truecolor LANG="${LANG:-C.UTF-8}"',
+    "command -v tmux >/dev/null || { echo 'This agent image needs tmux for recoverable sessions. Update the image.'; exit 1; }",
+    `terminalDir=${shellQuote(worktreePath)}`,
+    ...(terminal
+      ? [
+          `currentDir=$(tmux -L optio display-message -p -t ${shellQuote(`session-${sessionId}`)} '#{pane_current_path}' 2>/dev/null || true)`,
+          '[ -z "$currentDir" ] || { [ ! -d "$currentDir" ] || terminalDir="$currentDir"; }',
+        ]
+      : []),
+    `exec tmux -L optio -f /dev/null new-session -A -s ${shellQuote(shellName)} -c "$terminalDir" 'bash -l'`,
+  ].join("\n");
+}
+
 export async function sessionTerminalWs(app: FastifyInstance) {
   app.get("/ws/sessions/:sessionId/terminal", { websocket: true }, async (socket, req) => {
     // Synchronously, before any await: the client's first resize and any
@@ -76,38 +115,7 @@ export async function sessionTerminalWs(app: FastifyInstance) {
     const worktreePath = session.worktreePath ?? "/workspace/repo";
     const branch = session.branch;
 
-    const setupScript = [
-      "set -e",
-      // Wait for repo to be ready
-      'for i in $(seq 1 60); do [ -f "/workspace/.ready-$(hostname)" ] && break; sleep 1; done',
-      '[ -f "/workspace/.ready-$(hostname)" ] || { echo "Repo not ready"; exit 1; }',
-      // Acquire repo lock for worktree setup
-      "exec 9>/workspace/.repo-lock",
-      "flock 9",
-      "cd /workspace/repo",
-      "git fetch origin 2>/dev/null || true",
-      // Create worktree if not exists
-      `if [ ! -d "${worktreePath}" ]; then`,
-      `  git branch -D "${branch}" 2>/dev/null || true`,
-      `  git worktree add "${worktreePath}" -b "${branch}" origin/$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo main) 2>/dev/null || git worktree add "${worktreePath}" -b "${branch}" HEAD`,
-      `fi`,
-      "flock -u 9",
-      "exec 9>&-",
-      // Launch interactive shell in worktree. An exec gets no TERM or locale
-      // of its own: without them programs drop to no color (or 256) and
-      // mangle anything outside ASCII. The viewer is xterm.js.
-      `cd "${worktreePath}"`,
-      'export TERM=xterm-256color COLORTERM=truecolor LANG="${LANG:-C.UTF-8}"',
-      "command -v tmux >/dev/null || { echo 'This agent image needs tmux for recoverable sessions. Update the image.'; exit 1; }",
-      `terminalDir=${shellQuote(worktreePath)}`,
-      ...(terminal
-        ? [
-            `currentDir=$(tmux -L optio display-message -p -t ${shellQuote(`session-${session.id}`)} '#{pane_current_path}' 2>/dev/null || true)`,
-            '[ -z "$currentDir" ] || { [ ! -d "$currentDir" ] || terminalDir="$currentDir"; }',
-          ]
-        : []),
-      `exec tmux -L optio -f /dev/null new-session -A -s ${shellQuote(shellName)} -c "$terminalDir" 'bash -l'`,
-    ].join("\n");
+    const setupScript = buildSessionTerminalSetupScript(worktreePath, branch, terminal, shellName, session.id);
 
     let execSession: ExecSession | null = null;
     const detected = new Set<string>();

@@ -11,7 +11,7 @@ async function relaunchColumns(sql: postgres.Sql) {
     WHERE table_name = 'pr_reviews'
       AND column_name IN ('failure_code', 'relaunch_count', 'relaunch_not_before')
     ORDER BY column_name`;
-  return rows as Array<{ column_name: string; column_default: string | null; is_nullable: string }>;
+  return rows as unknown as Array<{ column_name: string; column_default: string | null; is_nullable: string }>;
 }
 
 describe("1796000200_pr_review_relaunch_cap", () => {
