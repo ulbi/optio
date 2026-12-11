@@ -93,3 +93,39 @@ export const NON_TERMINAL_PR_REVIEW_STATES: PrReviewState[] = [
   PrReviewState.SUBMITTED, // submitted isn't fully terminal — PR may advance
   PrReviewState.FAILED, // failed can be retried
 ];
+
+export const TRANSIENT_RUN_START_FAILURE_CODE = "run_start_empty_output";
+
+export function isTransientRunStartFailureCode(code: string | null | undefined): boolean {
+  return code === TRANSIENT_RUN_START_FAILURE_CODE;
+}
+
+export const RELAUNCH_BASE_DELAY_MS = 30_000;
+export const RELAUNCH_MAX_DELAY_MS = 30 * 60_000;
+
+export function relaunchBackoffDelayMs(relaunchCount: number): number {
+  const exponent = Math.max(0, relaunchCount);
+  return Math.min(RELAUNCH_MAX_DELAY_MS, RELAUNCH_BASE_DELAY_MS * 2 ** exponent);
+}
+
+export type RelaunchDecision =
+  | { allow: true; nextCount: number; nextNotBefore: Date }
+  | { allow: false; reason: "relaunch_cap_reached" | "relaunch_backoff_pending" };
+
+export function decideRelaunch(
+  state: { relaunchCount: number; relaunchNotBefore: Date | null },
+  now: Date,
+  maxAutoRereviews: number,
+): RelaunchDecision {
+  if (state.relaunchCount >= maxAutoRereviews) {
+    return { allow: false, reason: "relaunch_cap_reached" };
+  }
+  if (state.relaunchNotBefore && state.relaunchNotBefore.getTime() > now.getTime()) {
+    return { allow: false, reason: "relaunch_backoff_pending" };
+  }
+  return {
+    allow: true,
+    nextCount: state.relaunchCount + 1,
+    nextNotBefore: new Date(now.getTime() + relaunchBackoffDelayMs(state.relaunchCount)),
+  };
+}

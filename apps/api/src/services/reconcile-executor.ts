@@ -1114,8 +1114,18 @@ async function applyLaunchReviewRun(
     return { status: "error", reason: "wrong_kind", error: new Error("not pr-review") };
   }
   const prReviewId = snapshot.run.ref.id;
-  const { enqueueReviewRun } = await import("./pr-review-service.js");
+  const { enqueueReviewRun, relaunchFailedReview } = await import("./pr-review-service.js");
   try {
+    const reviewState = snapshot.run.status.state;
+    if (reviewState === PrReviewState.FAILED && snapshot.run.spec.origin === "auto" && !snapshot.run.spec.userEngaged) {
+      const result = await relaunchFailedReview({
+        prUrl: snapshot.run.spec.prUrl,
+        maxAutoRereviews: snapshot.run.spec.maxAutoRereviews,
+        trigger: action.trigger,
+      });
+      if (result.outcome === "launched") return { status: "applied", reason: `launch_${action.runKind}` };
+      return { status: "skipped", reason: result.outcome };
+    }
     await enqueueReviewRun(prReviewId, action.runKind, {
       prompt: action.prompt,
       resumeSessionId: action.resumeSessionId,

@@ -14,12 +14,14 @@ import {
   PrReviewState,
   PrReviewRunState,
   builtinPromptTemplates,
+  decideRelaunch,
   resolveRepoPlatform,
   REVIEW_TASK_FILE_PATH,
   PR_REVIEW_OUTPUT_PATH,
   renderPromptTemplate,
   shellSafeTitle,
   normalizeRepoUrl,
+  parseIntEnv,
   parsePrUrl,
   parseRepoUrl,
   type PrReviewRunKind,
@@ -54,7 +56,7 @@ export async function transitionPrReview(
   id: string,
   to: PrReviewState,
   trigger: string,
-  opts?: { message?: string; userId?: string; runId?: string },
+  opts?: { message?: string; userId?: string; runId?: string; failureCode?: string | null },
 ): Promise<PrReview | null> {
   const [current] = await db.select().from(prReviews).where(eq(prReviews.id, id));
   if (!current) return null;
@@ -63,7 +65,13 @@ export async function transitionPrReview(
 
   const [updated] = await db
     .update(prReviews)
-    .set({ state: to, updatedAt: new Date() })
+    .set({
+      state: to,
+      updatedAt: new Date(),
+      ...(opts?.failureCode !== undefined
+        ? { errorMessage: to === PrReviewState.FAILED ? (opts.message ?? null) : undefined, failureCode: opts.failureCode }
+        : {}),
+    })
     .where(eq(prReviews.id, id))
     .returning();
   if (!updated) return null;
@@ -433,6 +441,8 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
     // compare-and-swap on the version it saw: two sweeps (two API
     // instances) relaunching the same review start one run, not two. A
     // person's launch (no `seenVersion`) relaunches the review as it is now.
+    const headChanged = prContext.headSha !== existing.headSha;
+    const manualTrigger = origin !== "auto" || existing.userEngaged;
     const [reset] = await db
       .update(prReviews)
       .set({
@@ -446,6 +456,8 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
         autoSubmitted: false,
         errorMessage: null,
         controlIntent: null,
+        relaunchCount: headChanged || manualTrigger ? 0 : (existing.relaunchCount ?? 0),
+        relaunchNotBefore: headChanged || manualTrigger ? null : (existing.relaunchNotBefore ?? null),
         reconcileBackoffUntil: null,
         reconcileAttempts: 0,
         updatedAt: new Date(),
@@ -679,6 +691,91 @@ export async function enqueueReviewRun(
   return run;
 }
 
+// ── Failed auto-review relaunch ─────────────────────────────────────────────
+
+export type RelaunchOutcome =
+  | { outcome: "launched"; review: PrReview }
+  | { outcome: "raced"; review: PrReview }
+  | { outcome: "cap_reached" | "backoff_pending" | "not_failed" | "not_found"; review?: PrReview };
+
+export async function relaunchFailedReview(input: {
+  prUrl: string;
+  expectedWorkspaceId?: string | null;
+  seenVersion?: Date | null;
+  maxAutoRereviews?: number;
+  trigger?: string;
+}): Promise<RelaunchOutcome> {
+  const existing = await findReviewByUrl(input.prUrl);
+  if (!existing) return { outcome: "not_found" };
+  if (
+    input.expectedWorkspaceId !== undefined &&
+    existing.workspaceId !== input.expectedWorkspaceId
+  ) {
+    throw new ReviewScopeError("Review or repository is outside this workspace");
+  }
+  if (existing.state !== PrReviewState.FAILED || existing.origin !== "auto" || existing.userEngaged) {
+    return { outcome: "not_failed", review: existing };
+  }
+
+  const now = new Date();
+  let maxAutoRereviews = input.maxAutoRereviews;
+  if (maxAutoRereviews === undefined) {
+    const { getRepoByUrl } = await import("./repo-service.js");
+    const repoConfig = await getRepoByUrl(existing.repoUrl, existing.workspaceId ?? undefined);
+    maxAutoRereviews = repoConfig?.maxAutoResumes ?? parseIntEnv("OPTIO_MAX_AUTO_RESUMES", 10);
+  }
+
+  const decision = decideRelaunch(
+    { relaunchCount: existing.relaunchCount ?? 0, relaunchNotBefore: existing.relaunchNotBefore ?? null },
+    now,
+    maxAutoRereviews,
+  );
+  if (!decision.allow) {
+    return {
+      outcome: decision.reason === "relaunch_cap_reached" ? "cap_reached" : "backoff_pending",
+      review: existing,
+    };
+  }
+
+  const [reset] = await db
+    .update(prReviews)
+    .set({
+      state: PrReviewState.QUEUED,
+      errorMessage: null,
+      relaunchCount: decision.nextCount,
+      relaunchNotBefore: decision.nextNotBefore,
+      reconcileBackoffUntil: null,
+      reconcileAttempts: 0,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(prReviews.id, existing.id),
+        eq(prReviews.state, PrReviewState.FAILED),
+        input.seenVersion ? updatedAtMatches(prReviews.updatedAt, input.seenVersion) : undefined,
+      ),
+    )
+    .returning();
+  if (!reset) {
+    const theirs = (await findReviewByUrl(input.prUrl)) ?? existing;
+    return { outcome: "raced", review: theirs };
+  }
+
+  await db.insert(prReviewEvents).values({
+    prReviewId: reset.id,
+    fromState: PrReviewState.FAILED,
+    toState: PrReviewState.QUEUED,
+    trigger: input.trigger ?? "auto_relaunch_transient_start_failure",
+  });
+
+  const { getRepoByUrl } = await import("./repo-service.js");
+  const repoConfig = await getRepoByUrl(reset.repoUrl, reset.workspaceId ?? undefined);
+  if (!repoConfig) throw new Error(`Repo ${reset.repoUrl} is not configured in Optio`);
+  const prContext = await fetchPrContext(reset.repoUrl, reset.prNumber);
+  const run = await enqueueReviewRun(reset.id, "rereview", { prContext, repoConfig });
+  return { outcome: "launched", review: reset, run } as { outcome: "launched"; review: PrReview };
+}
+
 // ── Get / update ────────────────────────────────────────────────────────────
 
 export async function getPrReview(id: string): Promise<PrReview | null> {
@@ -876,7 +973,7 @@ export async function reReview(
   // doesn't kick in.
   await db
     .update(prReviews)
-    .set({ origin: "manual", userEngaged: true, updatedAt: new Date() })
+    .set({ origin: "manual", userEngaged: true, relaunchCount: 0, relaunchNotBefore: null, updatedAt: new Date() })
     .where(eq(prReviews.id, id));
 
   const run = await enqueueReviewRun(id, "rereview", {
@@ -1140,7 +1237,11 @@ export async function appendChatReplyFromRun(runId: string): Promise<void> {
 export async function setControlIntent(id: string, intent: "cancel" | "rereview"): Promise<void> {
   await db
     .update(prReviews)
-    .set({ controlIntent: intent, updatedAt: new Date() })
+    .set(
+      intent === "rereview"
+        ? { controlIntent: intent, relaunchCount: 0, relaunchNotBefore: null, updatedAt: new Date() }
+        : { controlIntent: intent, updatedAt: new Date() },
+    )
     .where(eq(prReviews.id, id));
   await enqueueReconcile({ kind: "pr-review", id }, { reason: `intent:${intent}` }).catch(() => {});
 }

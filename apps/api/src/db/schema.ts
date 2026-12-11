@@ -1699,6 +1699,9 @@ export const prReviews = pgTable(
     autoSubmitted: boolean("auto_submitted").notNull().default(false),
     submittedAt: timestamp("submitted_at", { withTimezone: true }),
     errorMessage: text("error_message"),
+    failureCode: text("failure_code"),
+    relaunchCount: integer("relaunch_count").notNull().default(0),
+    relaunchNotBefore: timestamp("relaunch_not_before", { withTimezone: true }),
     createdBy: uuid("created_by"),
     // Control plane — same shape as tasks/workflow_runs.
     controlIntent: text("control_intent"), // "cancel" | "rereview" | null
