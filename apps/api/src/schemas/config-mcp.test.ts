@@ -83,4 +83,28 @@ describe("McpServer manifest spec", () => {
     const result = ManifestSchema.safeParse(mcpManifest({}));
     expect(result.success).toBe(false);
   });
+
+  it("rejects headers without a url", () => {
+    const result = ManifestSchema.safeParse(
+      mcpManifest({ headers: { Authorization: "Bearer x" } }),
+    );
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result.error)).toContain("url");
+  });
+
+  it("rejects a url that is not a valid URL", () => {
+    const result = ManifestSchema.safeParse(mcpManifest({ url: "not a url at all" }));
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result.error)).toContain("url");
+  });
+
+  it("rejects a url with a non-http(s) scheme", () => {
+    const result = ManifestSchema.safeParse(mcpManifest({ url: "ftp://wiki.example.com/mcp" }));
+    expect(result.success).toBe(false);
+  });
+
+  it("accepts a wss url", () => {
+    const result = ManifestSchema.safeParse(mcpManifest({ url: "wss://wiki.example.com/mcp" }));
+    expect(result.success).toBe(true);
+  });
 });

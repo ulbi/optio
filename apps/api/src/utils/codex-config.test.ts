@@ -1,10 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WRITE_SETUP_FILES } from "./pod-env.js";
-import { codexMcpConfigToml, EXPORT_CODEX_HOME, tomlKey, tomlString } from "./codex-config.js";
+import {
+  codexMcpConfigToml,
+  EXPORT_CODEX_HOME,
+  resetSkippedHttpServerNoticesForTest,
+  tomlKey,
+  tomlString,
+} from "./codex-config.js";
 import { runHome } from "./harness-config.js";
 
 describe("codexMcpConfigToml", () => {
@@ -61,6 +67,23 @@ describe("codexMcpConfigToml", () => {
     expect(toml).toContain("[mcp_servers.docs]");
     expect(toml).not.toContain("wiki");
     expect(toml).not.toContain("https://wiki.example.com/mcp");
+  });
+
+  it("warns that Codex cannot use the http servers, then goes quiet", () => {
+    resetSkippedHttpServerNoticesForTest();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mixed = {
+      docs: { command: "docs-mcp", args: [] },
+      wiki: { type: "http", url: "https://wiki.example.com/mcp" },
+    } as never;
+    codexMcpConfigToml(mixed);
+    codexMcpConfigToml(mixed);
+    const lines = log.mock.calls.map((c) => String(c[0]));
+    expect(lines.some((l) => l.includes("wiki") && l.includes("Codex"))).toBe(true);
+    expect(lines).toHaveLength(2);
+    codexMcpConfigToml(mixed);
+    expect(log.mock.calls).toHaveLength(2);
+    log.mockRestore();
   });
 });
 

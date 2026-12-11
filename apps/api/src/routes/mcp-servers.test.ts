@@ -259,6 +259,50 @@ describe("POST /api/mcp-servers", () => {
 
     expect(res.statusCode).toBe(201);
   });
+
+  it("rejects headers without a url", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/mcp-servers",
+      payload: { name: "wiki", headers: { Authorization: "Bearer x" } },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toContain("url");
+  });
+
+  it("rejects a url that is not a valid URL", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/mcp-servers",
+      payload: { name: "wiki", url: "not a url at all" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toContain("url");
+  });
+
+  it("rejects a url with a non-http(s) scheme", async () => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/mcp-servers",
+      payload: { name: "wiki", url: "ftp://wiki.example.com/mcp" },
+    });
+
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("creates an http server with a wss url", async () => {
+    mockCreateMcpServer.mockResolvedValue({ id: "mcp-1", name: "wiki" });
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/mcp-servers",
+      payload: { name: "wiki", url: "wss://wiki.example.com/mcp" },
+    });
+
+    expect(res.statusCode).toBe(201);
+  });
 });
 
 describe("PATCH /api/mcp-servers/:id", () => {
@@ -304,6 +348,68 @@ describe("PATCH /api/mcp-servers/:id", () => {
     });
 
     expect(res.statusCode).toBe(404);
+  });
+
+  it("rejects adding a url to a stdio server", async () => {
+    mockGetMcpServer.mockResolvedValue({ id: "mcp-1", workspaceId: "ws-1", command: "npx" });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/mcp-servers/mcp-1",
+      payload: { url: "https://wiki.example.com/mcp" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateMcpServer).not.toHaveBeenCalled();
+  });
+
+  it("rejects switching a stdio server to http transport without a url", async () => {
+    mockGetMcpServer.mockResolvedValue({ id: "mcp-1", workspaceId: "ws-1", command: "npx" });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/mcp-servers/mcp-1",
+      payload: { transport: "http" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateMcpServer).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid url", async () => {
+    mockGetMcpServer.mockResolvedValue({
+      id: "mcp-1",
+      workspaceId: "ws-1",
+      transport: "http",
+      url: "https://wiki.example.com/mcp",
+    });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/mcp-servers/mcp-1",
+      payload: { url: "not a url" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateMcpServer).not.toHaveBeenCalled();
+  });
+
+  it("rejects removing the url of an http server", async () => {
+    mockGetMcpServer.mockResolvedValue({
+      id: "mcp-1",
+      workspaceId: "ws-1",
+      transport: "http",
+      url: "https://wiki.example.com/mcp",
+    });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/mcp-servers/mcp-1",
+      payload: { url: null },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateMcpServer).not.toHaveBeenCalled();
   });
 });
 

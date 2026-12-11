@@ -15,50 +15,13 @@ import { ErrorResponseSchema, IdParamsSchema } from "../schemas/common.js";
 import { McpServerSchema } from "../schemas/integration.js";
 import { requireRole } from "../plugins/auth.js";
 import { withManagedBy } from "../services/config/managed.js";
+import { MCP_TRANSPORT_FIELDS, refineMcpTransport } from "../schemas/mcp-transport.js";
 
 const scopeQuerySchema = z
   .object({
     scope: z.string().optional().describe("Optional scope filter (`global` | `repo`)"),
   })
   .describe("Query parameters for listing MCP servers");
-
-const STDIO_FIELDS = ["command", "args", "installCommand"] as const;
-const HTTP_FIELDS = ["url", "headers"] as const;
-
-function refineMcpTransport(value: Record<string, unknown>, ctx: z.RefinementCtx): void {
-  const transport = value.transport as string | undefined;
-  const hasHttp = value.url !== undefined || value.headers !== undefined || transport === "http";
-  const hasStdio = STDIO_FIELDS.some((f) => value[f] !== undefined);
-  if (hasHttp && hasStdio) {
-    ctx.addIssue({
-      code: "custom",
-      message:
-        "an http MCP server (url, headers) cannot also have stdio fields (command, args, installCommand)",
-      path: ["command"],
-    });
-    ctx.addIssue({
-      code: "custom",
-      message:
-        "a stdio MCP server (command, args, installCommand) cannot also have http fields (url, headers)",
-      path: ["url"],
-    });
-  }
-  if (transport === "http" && value.url === undefined) {
-    ctx.addIssue({
-      code: "custom",
-      message: "an http MCP server needs a url",
-      path: ["url"],
-    });
-  }
-  if (transport === "stdio" && value.url !== undefined) {
-    ctx.addIssue({
-      code: "custom",
-      message:
-        "a stdio MCP server (command, args, installCommand) cannot also have http fields (url, headers)",
-      path: ["url"],
-    });
-  }
-}
 
 const createMcpServerSchema = z
   .object({
@@ -82,19 +45,7 @@ const createMcpServerSchema = z
         "Who it belongs to: the organization (`workspace`, the default) or the caller (`me`)",
       ),
   })
-  .refine((value) => {
-    const hasHttp =
-      value.url !== undefined || value.headers !== undefined || value.transport === "http";
-    const hasStdio = STDIO_FIELDS.some((f) => value[f as keyof typeof value] !== undefined);
-    if (hasHttp && !hasStdio && value.transport === "http" && value.url === undefined) {
-      return false;
-    }
-    if (hasHttp && hasStdio) return false;
-    if (value.transport === "stdio" && value.url !== undefined) return false;
-    if (hasHttp) return true;
-    return hasStdio && value.command !== undefined;
-  })
-  .superRefine(refineMcpTransport)
+  .superRefine((value, ctx) => refineMcpTransport(value, ctx))
   .describe("Body for creating an MCP server");
 
 const updateMcpServerSchema = z
@@ -109,7 +60,48 @@ const updateMcpServerSchema = z
     headers: z.record(z.string()).nullable().optional(),
     enabled: z.boolean().optional(),
   })
+  .superRefine((value, ctx) => refineMcpTransport(value, ctx, { partial: true }))
   .describe("Partial update to an MCP server");
+
+type McpServerPatch = z.infer<typeof updateMcpServerSchema>;
+
+/**
+ * A PATCH on its own is partial: it may name only one side of the transport
+ * split. Read with the stored server it has to cohere — a stdio server that
+ * gains a url, or an http server whose url is taken away, was silently
+ * accepted before (a null is the field being cleared, so it counts as the
+ * absence it becomes, not the value it replaces).
+ */
+function transportError(
+  existing: {
+    transport?: "stdio" | "http" | null;
+    command?: string | null;
+    args?: string[];
+    installCommand?: string | null;
+    url?: string | null;
+    headers?: Record<string, string> | null;
+  },
+  patch: McpServerPatch,
+): string | null {
+  const touched = MCP_TRANSPORT_FIELDS.some((f) => patch[f] !== undefined);
+  if (!touched) return null;
+  const merged = {
+    command: patch.command !== undefined ? patch.command : (existing.command ?? undefined),
+    args: patch.args !== undefined ? patch.args : existing.args,
+    installCommand:
+      patch.installCommand !== undefined
+        ? patch.installCommand
+        : (existing.installCommand ?? undefined),
+    transport: patch.transport !== undefined ? patch.transport : (existing.transport ?? undefined),
+    url: patch.url !== undefined ? patch.url : (existing.url ?? undefined),
+    headers: patch.headers !== undefined ? patch.headers : (existing.headers ?? undefined),
+  };
+  const issues: { message: string }[] = [];
+  refineMcpTransport(merged, {
+    addIssue: (issue) => issues.push({ message: issue.message ?? "" }),
+  });
+  return issues.length > 0 ? issues[0].message : null;
+}
 
 const ServersListResponseSchema = z.object({ servers: z.array(McpServerSchema) });
 const ServerResponseSchema = z.object({ server: McpServerSchema });
@@ -236,7 +228,12 @@ export async function mcpServerRoutes(rawApp: FastifyInstance) {
         tags: ["Repos & Integrations"],
         params: IdParamsSchema,
         body: updateMcpServerSchema,
-        response: { 200: ServerResponseSchema, 403: ErrorResponseSchema, 404: ErrorResponseSchema },
+        response: {
+          200: ServerResponseSchema,
+          400: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+        },
       },
     },
     async (req, reply) => {
@@ -246,6 +243,10 @@ export async function mcpServerRoutes(rawApp: FastifyInstance) {
       const actor = actorOf(req);
       if (!canChange(existing.ownerUserId, actor, actor.isAdmin, "edit")) {
         return reply.status(403).send({ error: changeRefusal(existing.ownerUserId, "MCP server") });
+      }
+      const incoherent = transportError(existing, req.body);
+      if (incoherent) {
+        return reply.status(400).send({ error: "Validation error", details: incoherent });
       }
       const server = await mcpService.updateMcpServer(id, req.body);
       logAction({
