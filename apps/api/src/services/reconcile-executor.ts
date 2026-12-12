@@ -1021,7 +1021,9 @@ async function persistGithubCooldown(
   untilMs: number,
   opts: { incrementAttempts: boolean; errorMessage: string },
 ): Promise<void> {
-  const until = new Date(untilMs);
+  // postgres.js rejects non-string/Buffer template parameters: serialize the
+  // deadline to an ISO string ourselves (Postgres coerces it to timestamptz).
+  const until = new Date(untilMs).toISOString();
   if (kind === "repo") {
     const set: Record<string, unknown> = {
       reconcileBackoffUntil: sql`GREATEST(COALESCE(${tasks.reconcileBackoffUntil}, ${until}), ${until})`,
@@ -1117,13 +1119,18 @@ async function applyLaunchReviewRun(
   const { enqueueReviewRun, relaunchFailedReview } = await import("./pr-review-service.js");
   try {
     const reviewState = snapshot.run.status.state;
-    if (reviewState === PrReviewState.FAILED && snapshot.run.spec.origin === "auto" && !snapshot.run.spec.userEngaged) {
+    if (
+      reviewState === PrReviewState.FAILED &&
+      snapshot.run.spec.origin === "auto" &&
+      !snapshot.run.spec.userEngaged
+    ) {
       const result = await relaunchFailedReview({
         prUrl: snapshot.run.spec.prUrl,
         maxAutoRereviews: snapshot.run.spec.maxAutoRereviews,
         trigger: action.trigger,
       });
-      if (result.outcome === "launched") return { status: "applied", reason: `launch_${action.runKind}` };
+      if (result.outcome === "launched")
+        return { status: "applied", reason: `launch_${action.runKind}` };
       return { status: "skipped", reason: result.outcome };
     }
     await enqueueReviewRun(prReviewId, action.runKind, {
