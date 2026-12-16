@@ -26,13 +26,15 @@ describe("1796000000_task_obligations", () => {
       await Promise.all([locker, migration]);
       expect(Date.now() - started).toBeLessThan(20_000);
 
-      const [row] = await sql`SELECT turns, tool_calls, subagent_forks, subagent_completions FROM tasks WHERE id = ${task.id}`;
+      const [row] =
+        await sql`SELECT turns, tool_calls, subagent_forks, subagent_completions FROM tasks WHERE id = ${task.id}`;
       expect([row.turns, row.tool_calls, row.subagent_forks, row.subagent_completions]).toEqual([
         0, 0, 0, 0,
       ]);
 
       await sql`INSERT INTO task_obligations (task_id, kind, child_ref) VALUES (${task.id}, 'subagent', 'child-1')`;
-      const open = await sql`SELECT count(*)::int AS n FROM task_obligations WHERE task_id = ${task.id} AND state = 'open'`;
+      const open =
+        await sql`SELECT count(*)::int AS n FROM task_obligations WHERE task_id = ${task.id} AND state = 'open'`;
       expect(open[0].n).toBe(1);
     } finally {
       await db.drop();

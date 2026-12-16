@@ -42,19 +42,28 @@ describe("task-obligation-service pure decision helpers", () => {
 
   it("registers obligations with kind, child ref and open state", async () => {
     const captured: { values?: unknown } = {};
-    const insert = vi.fn(() => ({ values: async (v: unknown) => { captured.values = v; } }));
+    const insert = vi.fn(() => ({
+      values: async (v: unknown) => {
+        captured.values = v;
+      },
+    }));
     const kind: ObligationKind = "subagent";
-    await registerObligation(
-      { insert } as never,
-      { taskId: "t-1", kind, childRef: "child-9" },
-    );
-    expect(captured.values).toMatchObject({ taskId: "t-1", kind, childRef: "child-9", state: "open" });
+    await registerObligation({ insert } as never, { taskId: "t-1", kind, childRef: "child-9" });
+    expect(captured.values).toMatchObject({
+      taskId: "t-1",
+      kind,
+      childRef: "child-9",
+      state: "open",
+    });
   });
 
   it("closes obligations and bumps counters through the injected executor", async () => {
     const updated: unknown[] = [];
     const update = vi.fn(() => ({
-      set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
+      set: (v: unknown) => {
+        updated.push(v);
+        return { where: async () => undefined };
+      },
     }));
     const exec = { update } as never;
     await closeObligationsForTask(exec, "t-1");
@@ -66,14 +75,26 @@ describe("task-obligation-service pure decision helpers", () => {
 
   it("registers a subagent obligation and its fork counter", async () => {
     const captured: { values?: unknown } = {};
-    const insert = vi.fn(() => ({ values: async (v: unknown) => { captured.values = v; } }));
+    const insert = vi.fn(() => ({
+      values: async (v: unknown) => {
+        captured.values = v;
+      },
+    }));
     const updated: unknown[] = [];
     const update = vi.fn(() => ({
-      set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
+      set: (v: unknown) => {
+        updated.push(v);
+        return { where: async () => undefined };
+      },
     }));
     const exec = { insert, update } as never;
     await registerSubagentObligation(exec, "t-1", "child-7");
-    expect(captured.values).toMatchObject({ taskId: "t-1", kind: "subagent", childRef: "child-7", state: "open" });
+    expect(captured.values).toMatchObject({
+      taskId: "t-1",
+      kind: "subagent",
+      childRef: "child-7",
+      state: "open",
+    });
     expect(update).toHaveBeenCalledTimes(1);
     expect(Object.keys(updated[0] as object)[0]).toBe("subagentForks");
   });
@@ -91,7 +112,10 @@ describe("task-obligation-service pure decision helpers", () => {
   it("counts every tool call as a tool call; forks come only from obligation registration", async () => {
     const updated: unknown[] = [];
     const update = vi.fn(() => ({
-      set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
+      set: (v: unknown) => {
+        updated.push(v);
+        return { where: async () => undefined };
+      },
     }));
     const exec = { update } as never;
     await recordToolCall(exec, "t-1", "Bash");
@@ -105,7 +129,10 @@ describe("task-obligation-service pure decision helpers", () => {
   it("completes a subagent obligation and bumps only completions, in one transaction", async () => {
     const updated: unknown[] = [];
     const update = vi.fn(() => ({
-      set: (v: unknown) => { updated.push(v); return { where: async () => undefined }; },
+      set: (v: unknown) => {
+        updated.push(v);
+        return { where: async () => undefined };
+      },
     }));
     const seen: unknown[] = [];
     const exec = {
@@ -125,7 +152,10 @@ describe("task-obligation-service pure decision helpers", () => {
   it("survives concurrent counter bumps in one task", async () => {
     const seen: unknown[] = [];
     const update = vi.fn(() => ({
-      set: (v: unknown) => { seen.push(v); return { where: async () => undefined }; },
+      set: (v: unknown) => {
+        seen.push(v);
+        return { where: async () => undefined };
+      },
     }));
     const exec = { update } as never;
     await Promise.all([

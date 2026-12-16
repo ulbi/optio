@@ -213,7 +213,10 @@ describe("mcp transport validation e2e", () => {
       const line = lines.find((l) => l.startsWith("file .mcp.json="));
       expect(line).toBeDefined();
       const mcp = JSON.parse(JSON.parse(line!.slice("file .mcp.json=".length)) as string) as {
-        mcpServers: Record<string, { type?: string; url?: string; headers?: Record<string, string> }>;
+        mcpServers: Record<
+          string,
+          { type?: string; url?: string; headers?: Record<string, string> }
+        >;
       };
       expect(mcp.mcpServers["e2e-wiki-http"]).toMatchObject({
         type: "http",
@@ -245,7 +248,9 @@ describe("mcp transport validation e2e", () => {
       const lines = await logEntries(run.id);
       const line = lines.find((l) => l.startsWith("file .cursor/mcp.json="));
       expect(line).toBeDefined();
-      const cursor = JSON.parse(JSON.parse(line!.slice("file .cursor/mcp.json=".length)) as string) as {
+      const cursor = JSON.parse(
+        JSON.parse(line!.slice("file .cursor/mcp.json=".length)) as string,
+      ) as {
         mcpServers: Record<string, unknown>;
       };
       // The http server has no command for Cursor: it must be absent.

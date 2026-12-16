@@ -2,7 +2,12 @@ import { eq, and, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { taskObligations, workRuns } from "../db/schema.js";
 
-export const MONOTONE_COUNTERS = ["turns", "tool_calls", "subagent_forks", "subagent_completions"] as const;
+export const MONOTONE_COUNTERS = [
+  "turns",
+  "tool_calls",
+  "subagent_forks",
+  "subagent_completions",
+] as const;
 
 export type MonotoneCounter = (typeof MONOTONE_COUNTERS)[number];
 
@@ -159,10 +164,7 @@ export function readBaseline(task: {
   };
 }
 
-export function decideStale(
-  baseline: CounterBaseline,
-  current: CounterBaseline,
-): boolean {
+export function decideStale(baseline: CounterBaseline, current: CounterBaseline): boolean {
   if (current.obligationsOpen > 0) return false;
   return (
     current.turns === baseline.turns &&

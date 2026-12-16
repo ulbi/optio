@@ -991,10 +991,12 @@ describe("repo-cleanup-worker", () => {
           updatedAt: new Date(Date.now() - 700_000).toISOString(),
         });
         selectResults = [[], [task]];
-        mockStaleTransition.mockImplementationOnce(async (_taskId, _to, _baseline, _message, before) => {
-          await before?.(_taskId);
-          return true;
-        });
+        mockStaleTransition.mockImplementationOnce(
+          async (_taskId, _to, _baseline, _message, before) => {
+            await before?.(_taskId);
+            return true;
+          },
+        );
         await processorFn();
         expect(mockUpdateWorktree).toHaveBeenCalledWith("uncertain", "preserved");
         expect(mockStaleTransition).toHaveBeenCalledWith(
@@ -1011,7 +1013,22 @@ describe("repo-cleanup-worker", () => {
 
     it("does not flag a task whose counters moved since the candidate read", async () => {
       const task = makeTask({ id: "moved", state: "running" });
-      selectResults = [[], [task], [{ turns: 9, toolCalls: 3, inputTokens: 0, outputTokens: 0, consumedBytes: 0, subagentForks: 0, subagentCompletions: 0 }], []];
+      selectResults = [
+        [],
+        [task],
+        [
+          {
+            turns: 9,
+            toolCalls: 3,
+            inputTokens: 0,
+            outputTokens: 0,
+            consumedBytes: 0,
+            subagentForks: 0,
+            subagentCompletions: 0,
+          },
+        ],
+        [],
+      ];
       await processorFn();
       expect(mockUpdateWorktree).not.toHaveBeenCalledWith("moved", "preserved");
       expect(mockTransitionTask).not.toHaveBeenCalled();

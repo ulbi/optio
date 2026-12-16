@@ -67,8 +67,12 @@ vi.mock("./reconcile-queue.js", () => ({ enqueueReconcile: vi.fn().mockResolvedV
 vi.mock("./run-log-service.js", () => ({}));
 vi.mock("./event-bus.js", () => ({ publishEvent: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../utils/db-errors.js", () => ({ isUniqueViolation: vi.fn().mockReturnValue(false) }));
-vi.mock("../utils/pg-timestamp.js", () => ({ updatedAtMatches: vi.fn().mockReturnValue(undefined) }));
-vi.mock("../logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock("../utils/pg-timestamp.js", () => ({
+  updatedAtMatches: vi.fn().mockReturnValue(undefined),
+}));
+vi.mock("../logger.js", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
 vi.mock("../workers/pr-review-worker.js", () => ({
   prReviewRunQueue: { add: vi.fn().mockResolvedValue(undefined) },
 }));
@@ -103,8 +107,12 @@ describe("relaunchFailedReview", () => {
       .mockReturnValueOnce(chainableSelect([REV]))
       .mockReturnValueOnce(chainableSelect([{ ...REV, state: "queued" }]))
       .mockReturnValueOnce(chainableSelect([{ ...REV, state: "reviewing" }]));
-    updateMock.mockReturnValueOnce(chainableUpdate([{ ...REV, state: "queued", relaunchCount: 4 }]));
-    updateMock.mockReturnValueOnce(chainableUpdate([{ ...REV, state: "reviewing", relaunchCount: 4 }]));
+    updateMock.mockReturnValueOnce(
+      chainableUpdate([{ ...REV, state: "queued", relaunchCount: 4 }]),
+    );
+    updateMock.mockReturnValueOnce(
+      chainableUpdate([{ ...REV, state: "reviewing", relaunchCount: 4 }]),
+    );
     insertMock.mockReturnValueOnce(chainableInsert([{ id: "evt-1" }]));
     insertMock.mockReturnValueOnce(chainableInsert([{ id: "run-1", prReviewId: REV.id }]));
     insertMock.mockReturnValueOnce(chainableInsert([{ id: "evt-2" }]));

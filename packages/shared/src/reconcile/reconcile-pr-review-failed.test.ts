@@ -1,13 +1,11 @@
 import { describe, it, expect } from "vitest";
 import { reconcilePrReview } from "./reconcile-pr-review.js";
-import type {
-  PrReviewRunSpec,
-  PrReviewRunStatus,
-  PrStatus,
-  Run,
-  WorldSnapshot,
-} from "./types.js";
-import { PrReviewState, PrReviewRunState, TRANSIENT_RUN_START_FAILURE_CODE } from "../types/pr-review.js";
+import type { PrReviewRunSpec, PrReviewRunStatus, PrStatus, Run, WorldSnapshot } from "./types.js";
+import {
+  PrReviewState,
+  PrReviewRunState,
+  TRANSIENT_RUN_START_FAILURE_CODE,
+} from "../types/pr-review.js";
 
 const NOW = new Date("2026-12-07T12:00:00Z");
 const ago = (ms: number) => new Date(NOW.getTime() - ms);
@@ -130,33 +128,19 @@ describe("reconcilePrReview — FAILED relaunch", () => {
   });
 
   it("a RunStartError message alone does not count as transient without the failure code", () => {
-    expect(
-      reconcilePrReview(world(reviewRun({ failureCode: null }))).kind,
-    ).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({ failureCode: null }))).kind).toBe("noop");
   });
 
   it("failed review above the auto-rereview cap is not relaunched", () => {
-    expect(
-      reconcilePrReview(
-        world(reviewRun({ relaunchCount: 3 })),
-      ).kind,
-    ).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 3 }))).kind).toBe("noop");
   });
 
   it("failed review below the cap still relaunches", () => {
-    expect(
-      reconcilePrReview(
-        world(reviewRun({ relaunchCount: 2 })),
-      ).kind,
-    ).toBe("launchReviewRun");
+    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 2 }))).kind).toBe("launchReviewRun");
   });
 
   it("failed review at the persistent relaunch cap is not relaunched", () => {
-    expect(
-      reconcilePrReview(
-        world(reviewRun({ relaunchCount: 3 })),
-      ).kind,
-    ).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 3 }))).kind).toBe("noop");
   });
 
   it("failed review inside the relaunch backoff is not relaunched", () => {

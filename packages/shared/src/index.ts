@@ -10,6 +10,7 @@ export * from "./utils/state-machine.js";
 export * from "./utils/normalize-repo-url.js";
 export * from "./utils/extract-work-links.js";
 export * from "./utils/work-link-status.js";
+export * from "./utils/check-conclusion.js";
 export * from "./utils/agent-usage.js";
 export * from "./utils/transcript-source.js";
 export * from "./utils/codex-questions.js";
@@ -57,6 +58,7 @@ export * from "./types/model-provider.js";
 export * from "./types/agent-credential.js";
 export * from "./utils/pr-tool-calls.js";
 export * from "./utils/terminal.js";
+export * from "./utils/claim-session.js";
 export * from "./types/config.js";
 export * from "./config/manifest.js";
 export * from "./config/inline.js";
@@ -67,6 +69,7 @@ export * from "./config/features.js";
 export * from "./usage/index.js";
 
 export * from "./controller-tools.js";
+export * from "./instance-update.js";
 
 export * from "./utils/session-work-links.js";
 
@@ -81,3 +84,6 @@ export { changeRequestAbbrev, isMergeRequest } from "./utils/change-request.js";
 export * from "./pr-inbox/index.js";
 
 export { workOrigin, type WorkOrigin } from "./work/origin.js";
+
+// The keywords an agent harness acts on in a prompt (docs/prompt-keywords.md).
+export * from "./prompt-keywords/index.js";

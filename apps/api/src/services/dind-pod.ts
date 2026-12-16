@@ -131,6 +131,18 @@ export function dindPodFields(privileged = isDindPrivilegedEnabled()) {
 }
 
 /**
+ * Env the privileged DinD pod's container adds. Agents are exec'd in as the
+ * container's user, uid 0 there (inside the pod's user namespace). Claude
+ * Code refuses `--dangerously-skip-permissions` as root unless IS_SANDBOX=1
+ * says the process is sandboxed, which the user namespace makes true; HOME
+ * keeps every harness on the home volume (root's would be /root). The base
+ * pod runs as `agent` and needs neither.
+ */
+export function dindPodEnv(privileged = isDindPrivilegedEnabled()): Record<string, string> {
+  return privileged ? { IS_SANDBOX: "1", HOME: "/home/agent" } : {};
+}
+
+/**
  * The init container that refuses to start a privileged DinD pod outside a
  * user namespace (USER_NAMESPACE_GUARD_COMMAND). It runs unprivileged, from
  * the pod's own image, before dockerd's container.

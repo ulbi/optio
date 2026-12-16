@@ -477,11 +477,16 @@ describe("execRunProtocol", () => {
     });
     const sleeps: number[] = [];
     await expect(
-      execRunProtocol.startRun(rt, HANDLE, { script: "exit 0", initialStdin: "" }, {
-        sleep: async (ms) => {
-          sleeps.push(ms);
+      execRunProtocol.startRun(
+        rt,
+        HANDLE,
+        { script: "exit 0", initialStdin: "" },
+        {
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
         },
-      }),
+      ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(RunStartError);
       const e = err as RunStartError & { emptyOutput?: boolean; attempts?: number };
@@ -507,9 +512,14 @@ describe("execRunProtocol", () => {
         }
       });
     });
-    const result = await execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
-      sleep: async () => {},
-    });
+    const result = await execRunProtocol.startRun(
+      rt,
+      HANDLE,
+      { script: "true", initialStdin: "" },
+      {
+        sleep: async () => {},
+      },
+    );
     expect(result.pid).toBe(777);
     expect(calls).toHaveLength(3);
   });
@@ -520,9 +530,14 @@ describe("execRunProtocol", () => {
       s.stderrW.end("bash: git: not found\n");
     });
     await expect(
-      execRunProtocol.startRun(rt, HANDLE, { script: "exit 1", initialStdin: "" }, {
-        sleep: async () => {},
-      }),
+      execRunProtocol.startRun(
+        rt,
+        HANDLE,
+        { script: "exit 1", initialStdin: "" },
+        {
+          sleep: async () => {},
+        },
+      ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(RunStartError);
       expect((err as RunStartError & { emptyOutput?: boolean }).emptyOutput).toBe(false);
@@ -545,9 +560,14 @@ describe("execRunProtocol", () => {
         }
       });
     });
-    const result = await execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
-      sleep: async () => {},
-    });
+    const result = await execRunProtocol.startRun(
+      rt,
+      HANDLE,
+      { script: "true", initialStdin: "" },
+      {
+        sleep: async () => {},
+      },
+    );
     expect(result.pid).toBe(555);
     expect(calls).toHaveLength(3);
   });
@@ -560,9 +580,14 @@ describe("execRunProtocol", () => {
       });
     });
     await expect(
-      execRunProtocol.startRun(rt, HANDLE, { script: "true", initialStdin: "" }, {
-        sleep: async () => {},
-      }),
+      execRunProtocol.startRun(
+        rt,
+        HANDLE,
+        { script: "true", initialStdin: "" },
+        {
+          sleep: async () => {},
+        },
+      ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(RunStartError);
       expect((err as Error).message).toContain("connection reset by peer");
@@ -588,9 +613,14 @@ describe("execRunProtocol", () => {
       }),
     };
     await expect(
-      execRunProtocol.startRun(withStatus, HANDLE, { script: "true", initialStdin: "" }, {
-        sleep: async () => {},
-      }),
+      execRunProtocol.startRun(
+        withStatus,
+        HANDLE,
+        { script: "true", initialStdin: "" },
+        {
+          sleep: async () => {},
+        },
+      ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(RunStartError);
       const msg = (err as Error).message;
@@ -616,9 +646,14 @@ describe("execRunProtocol", () => {
       },
     };
     await expect(
-      execRunProtocol.startRun(withStatus, HANDLE, { script: "true", initialStdin: "" }, {
-        sleep: async () => {},
-      }),
+      execRunProtocol.startRun(
+        withStatus,
+        HANDLE,
+        { script: "true", initialStdin: "" },
+        {
+          sleep: async () => {},
+        },
+      ),
     ).rejects.toBeInstanceOf(RunStartError);
   });
 
@@ -763,6 +798,38 @@ describe("execRunProtocol", () => {
       execRunProtocol.deliverStdin(closed.rt, HANDLE, { runDir: RUN_DIR, line: "late" }),
     ).rejects.toBeInstanceOf(RunStdinClosedError);
   });
+
+  it.each([true, false])(
+    "sends a stop confirmation only for a current hold (%s)",
+    async (current) => {
+      let waiting = false;
+      const { rt, calls, sessions } = stubExec((_cmd, s) => {
+        waiting = true;
+        s.stdoutW.write("ready\n");
+        s.stdin.once("finish", () => s.stdoutW.end("killed\n"));
+      });
+      const afterResult = {
+        outputBytes: 5,
+        quietMs: 120000,
+        confirm: async () => {
+          expect(calls).toHaveLength(1);
+          expect(waiting).toBe(true);
+          return current;
+        },
+      };
+      const sent = await execRunProtocol.killRun(rt, HANDLE, {
+        runDir: RUN_DIR,
+        pid: 73,
+        signal: "TERM",
+        afterResult,
+      });
+      expect(sent).toBe(current);
+      expect(Buffer.concat(sessions[0].stdinData).toString()).toBe(current ? "confirm\n" : "");
+      expect(calls[0][2]).toContain("read -r -t 3");
+      expect(() => killRunScript(RUN_DIR, "TERM", undefined, afterResult)).toThrow();
+      expect(() => killRunScript(RUN_DIR, "KILL", 73, afterResult)).toThrow();
+    },
+  );
 
   it("killRun reports whether anything was signalled", async () => {
     const killed = stubExec((_cmd, s) => {

@@ -180,7 +180,10 @@ export async function sweepExternalPrs(): Promise<void> {
               const maxAutoRereviews =
                 repo.maxAutoResumes ?? parseIntEnv("OPTIO_MAX_AUTO_RESUMES", 10);
               const decision = decideRelaunch(
-                { relaunchCount: existing.relaunchCount ?? 0, relaunchNotBefore: existing.relaunchNotBefore ?? null },
+                {
+                  relaunchCount: existing.relaunchCount ?? 0,
+                  relaunchNotBefore: existing.relaunchNotBefore ?? null,
+                },
                 new Date(),
                 maxAutoRereviews,
               );

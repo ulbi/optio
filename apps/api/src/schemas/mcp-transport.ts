@@ -14,11 +14,7 @@ import type { z } from "zod";
 
 export const MCP_STDIO_FIELDS = ["command", "args", "installCommand"] as const;
 export const MCP_HTTP_FIELDS = ["url", "headers"] as const;
-export const MCP_TRANSPORT_FIELDS = [
-  "transport",
-  ...MCP_HTTP_FIELDS,
-  ...MCP_STDIO_FIELDS,
-] as const;
+export const MCP_TRANSPORT_FIELDS = ["transport", ...MCP_HTTP_FIELDS, ...MCP_STDIO_FIELDS] as const;
 
 export type McpTransport = "stdio" | "http";
 
@@ -52,8 +48,7 @@ export function refineMcpTransport(
   options?: { partial?: boolean },
 ): void {
   const transport = value.transport ?? undefined;
-  const hasHttp =
-    value.url !== undefined || value.headers !== undefined || transport === "http";
+  const hasHttp = value.url !== undefined || value.headers !== undefined || transport === "http";
   const hasStdio = MCP_STDIO_FIELDS.some((f) => value[f] !== undefined && value[f] !== null);
   if (value.url !== undefined && value.url !== null && !isValidHttpUrl(value.url)) {
     ctx.addIssue({

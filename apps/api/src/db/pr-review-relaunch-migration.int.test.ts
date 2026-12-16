@@ -11,7 +11,11 @@ async function relaunchColumns(sql: postgres.Sql) {
     WHERE table_name = 'pr_reviews'
       AND column_name IN ('failure_code', 'relaunch_count', 'relaunch_not_before')
     ORDER BY column_name`;
-  return rows as unknown as Array<{ column_name: string; column_default: string | null; is_nullable: string }>;
+  return rows as unknown as Array<{
+    column_name: string;
+    column_default: string | null;
+    is_nullable: string;
+  }>;
 }
 
 describe("1796000200_pr_review_relaunch_cap", () => {
@@ -40,7 +44,8 @@ describe("1796000200_pr_review_relaunch_cap", () => {
       expect(byName.get("relaunch_not_before")?.is_nullable).toBe("YES");
       expect(byName.get("failure_code")?.is_nullable).toBe("YES");
 
-      const [after] = await sql`SELECT failure_code, relaunch_count, relaunch_not_before FROM pr_reviews WHERE id = ${review.id}`;
+      const [after] =
+        await sql`SELECT failure_code, relaunch_count, relaunch_not_before FROM pr_reviews WHERE id = ${review.id}`;
       expect([after.failure_code, after.relaunch_count, after.relaunch_not_before]).toEqual([
         null,
         0,
@@ -84,7 +89,8 @@ describe("1796000200_pr_review_relaunch_cap", () => {
       });
 
       const contender = postgres(
-        process.env.OPTIO_TEST_PG_URL ?? "postgres://optio_test:optio_test@127.0.0.1:54329/postgres",
+        process.env.OPTIO_TEST_PG_URL ??
+          "postgres://optio_test:optio_test@127.0.0.1:54329/postgres",
         { max: 1, onnotice: () => {} },
       );
       const started = Date.now();
@@ -152,7 +158,8 @@ describe("1796000200_pr_review_relaunch_cap", () => {
       const [row] = await sql`SELECT state, relaunch_count FROM pr_reviews WHERE id = ${review.id}`;
       expect(row.state).toBe("queued");
       expect(row.relaunch_count).toBe(1);
-      const events = await sql`SELECT count(*)::int AS n FROM pr_review_events WHERE pr_review_id = ${review.id}`;
+      const events =
+        await sql`SELECT count(*)::int AS n FROM pr_review_events WHERE pr_review_id = ${review.id}`;
       expect(events[0].n).toBe(1);
     } finally {
       await db.drop();

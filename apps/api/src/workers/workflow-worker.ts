@@ -7,6 +7,8 @@ import {
   DEFAULT_MAX_TURNS_CODING,
   parseIntEnv,
   describeError,
+  isDuplicateMcpNameError,
+  isCodexSignInError,
   stripNul,
 } from "@optio/shared";
 import { getEventParser } from "../services/event-parsers.js";
@@ -76,7 +78,12 @@ export function shouldRetryWorkflowProvisioning(
   state: string,
 ): boolean {
   if (state !== "running") return false;
-  if (!executionAttempted) return true;
+  if (!executionAttempted) {
+    // MCP conflicts and broken Codex defaults require a configuration
+    // change. Leave the normal retry budget intact for a manual retry.
+    const message = describeError(err);
+    return !isDuplicateMcpNameError(message) && !isCodexSignInError(message);
+  }
   return isTransientRunStartError(err);
 }
 

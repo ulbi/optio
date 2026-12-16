@@ -192,12 +192,24 @@ describe("repo pod init and a readiness marker left by the previous boot", { ski
     const volume = `${id}-shared`;
     ok("volume", "create", volume);
     volumes.push(volume);
-    ok("run", "--rm", "--network", "none", "-v", `${volume}:/workspace`, "--entrypoint", "bash", image, "-c", [
-      "set -e",
-      "git init -q -b main /workspace/.seed",
-      "cd /workspace/.seed",
-      "git -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m seed",
-    ].join("\n"));
+    ok(
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "-v",
+      `${volume}:/workspace`,
+      "--entrypoint",
+      "bash",
+      image,
+      "-c",
+      [
+        "set -e",
+        "git init -q -b main /workspace/.seed",
+        "cd /workspace/.seed",
+        "git -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m seed",
+      ].join("\n"),
+    );
     const first = boot("shared-boot1", volume, { entrypoint: "/opt/optio/repo-init.sh" });
     await until("the first pod's own marker", first, () => gate(first) === 0);
     const firstHostname = hostnameOf(first);
