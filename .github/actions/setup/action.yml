@@ -8,5 +8,7 @@ runs:
       with:
         node-version-file: .node-version
         cache: pnpm
-    - run: pnpm install --frozen-lockfile
+    - run: pnpm install --frozen-lockfile --config.confirm-modules-purge=false
+      env:
+        CI: "true"
       shell: bash
