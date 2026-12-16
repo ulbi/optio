@@ -69,11 +69,19 @@ export async function transitionPrReview(
     runId?: string;
     failureCode?: string | null;
     finishChat?: boolean;
+    /** Claim the transition only while the row is still in one of these states. */
+    expectedStates?: readonly PrReviewState[];
+    /** Written together with the state, e.g. the submission claim's timestamp. */
+    submittedAt?: Date;
   },
 ): Promise<PrReview | null> {
   const [current] = await db.select().from(prReviews).where(eq(prReviews.id, id));
   if (!current) return null;
   const fromState = current.state as PrReviewState;
+  // A stale caller that expects a specific prior state loses the claim —
+  // including when that prior state is now the target state. Without this,
+  // `fromState === to` would make a second submit look like a success.
+  if (opts?.expectedStates && !opts.expectedStates.includes(fromState)) return null;
   if (fromState === to) return current;
 
   const [updated] = await db
@@ -87,10 +95,12 @@ export async function transitionPrReview(
             failureCode: opts.failureCode,
           }
         : {}),
+      ...(opts?.submittedAt ? { submittedAt: opts.submittedAt } : {}),
     })
     .where(
       and(
         eq(prReviews.id, id),
+        opts?.expectedStates ? inArray(prReviews.state, [...opts.expectedStates]) : undefined,
         opts?.finishChat
           ? and(
               eq(prReviews.state, PrReviewState.REVIEWING),
@@ -1001,7 +1011,16 @@ export async function parseReviewOutput(runId: string, draftFile = ""): Promise<
         .where(eq(prReviews.id, review.id));
       logger.info({ prReviewId: review.id }, "Review auto-submitted (on_pr_post)");
     } catch (err) {
-      logger.warn({ err, prReviewId: review.id }, "Auto-submit failed — left in ready state");
+      // The reconciler may have won the claim between our read and our call.
+      // That is a successful auto-submit, not a failure; only mark the flag
+      // (no updatedAt bump — it would invalidate the winner's CAS writes).
+      const [current] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
+      if (current?.state === PrReviewState.SUBMITTED) {
+        await db.update(prReviews).set({ autoSubmitted: true }).where(eq(prReviews.id, review.id));
+        logger.info({ prReviewId: review.id }, "Review auto-submitted by reconciler (on_pr_post)");
+      } else {
+        logger.warn({ err, prReviewId: review.id }, "Auto-submit failed — left in ready state");
+      }
     }
   }
 }
@@ -1030,6 +1049,46 @@ function extractVerdictJson(
 
 // ── Submit review ──────────────────────────────────────────────────────────
 
+/**
+ * Release a claim whose GitHub call failed, so the review can be retried.
+ * The claim is keyed on its submittedAt timestamp: a newer claim (or a review
+ * moved on by someone else) is never overwritten by a failed older call.
+ */
+async function releaseReviewSubmissionClaim(
+  id: string,
+  fromState: PrReviewState,
+  claimedAt: Date,
+): Promise<void> {
+  const [released] = await db
+    .update(prReviews)
+    .set({ state: fromState, submittedAt: null, updatedAt: new Date() })
+    .where(
+      and(
+        eq(prReviews.id, id),
+        eq(prReviews.state, PrReviewState.SUBMITTED),
+        eq(prReviews.submittedAt, claimedAt),
+      ),
+    )
+    .returning();
+  // Someone already moved the review on (a new run, a cancel): leave it be.
+  if (!released) return;
+  await db.insert(prReviewEvents).values({
+    prReviewId: id,
+    fromState: PrReviewState.SUBMITTED,
+    toState: fromState,
+    trigger: "submit_failed",
+  });
+  await publishEvent({
+    type: "pr_review:state_changed" as never,
+    prReviewId: id,
+    fromState: PrReviewState.SUBMITTED,
+    toState: fromState,
+    trigger: "submit_failed",
+    timestamp: new Date().toISOString(),
+  }).catch(() => {});
+  await enqueueReconcile({ kind: "pr-review", id }, { reason: "submit_failed" }).catch(() => {});
+}
+
 export async function submitReview(
   id: string,
   userId?: string,
@@ -1040,6 +1099,16 @@ export async function submitReview(
   if (!submittable.includes(review.state as PrReviewState)) {
     throw new Error(`Cannot submit review in ${review.state} state`);
   }
+
+  // The atomic claim is the deduplication gate: only the caller whose guarded
+  // UPDATE wins contacts GitHub. Both automatic submit paths go through here.
+  const claimedAt = new Date();
+  const claimed = await transitionPrReview(id, PrReviewState.SUBMITTED, "user_submit", {
+    userId,
+    expectedStates: submittable,
+    submittedAt: claimedAt,
+  });
+  if (!claimed) throw new Error(`Cannot submit review in ${review.state} state`);
 
   const repoUrl = review.repoUrl;
   const { platform, ri } = await getGitPlatformForRepo(repoUrl, {
@@ -1063,22 +1132,22 @@ export async function submitReview(
       ...(c.side ? { side: c.side } : {}),
     }));
 
-  const result = await platform.submitReview(ri, review.prNumber, {
-    event,
-    body: review.summary ?? "Review by Optio",
-    commitId: review.headSha,
-    comments: comments.length > 0 ? comments : undefined,
-  });
+  let result: { url: string };
+  try {
+    result = await platform.submitReview(ri, review.prNumber, {
+      event,
+      body: review.summary ?? "Review by Optio",
+      commitId: review.headSha,
+      comments: comments.length > 0 ? comments : undefined,
+    });
+  } catch (err) {
+    // The claim was written before the call. Release it under the claim's
+    // timestamp so a retry can post once; never release a newer claim.
+    await releaseReviewSubmissionClaim(id, review.state as PrReviewState, claimedAt);
+    throw err;
+  }
 
-  await db
-    .update(prReviews)
-    .set({ submittedAt: new Date(), updatedAt: new Date() })
-    .where(eq(prReviews.id, id));
-  const updated = await transitionPrReview(id, PrReviewState.SUBMITTED, "user_submit", {
-    userId,
-  });
-
-  return { review: updated ?? review, reviewUrl: result.url };
+  return { review: claimed, reviewUrl: result.url };
 }
 
 // ── Re-review ──────────────────────────────────────────────────────────────
