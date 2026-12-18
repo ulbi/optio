@@ -1209,26 +1209,19 @@ async function applyLaunchReviewRun(
     return { status: "error", reason: "wrong_kind", error: new Error("not pr-review") };
   }
   const prReviewId = snapshot.run.ref.id;
-  const { enqueueReviewRun, relaunchFailedReview } = await import("./pr-review-service.js");
+  // Claim this snapshot's version before launching: two concurrent passes over
+  // the same review (e.g. the failure transition's enqueue and a resync) must
+  // not both insert a run and spend the same retry budget.
+  const casResult = await casUpdate("pr_reviews", prReviewId, snapshot.run.status.updatedAt, {});
+  if (casResult === "stale") return { status: "stale", reason: "cas_failed_launch" };
+  const { enqueueReviewRun } = await import("./pr-review-service.js");
   try {
-    const reviewState = snapshot.run.status.state;
-    if (
-      reviewState === PrReviewState.FAILED &&
-      snapshot.run.spec.origin === "auto" &&
-      !snapshot.run.spec.userEngaged
-    ) {
-      const result = await relaunchFailedReview({
-        prUrl: snapshot.run.spec.prUrl,
-        maxAutoRereviews: snapshot.run.spec.maxAutoRereviews,
-        trigger: action.trigger,
-      });
-      if (result.outcome === "launched")
-        return { status: "applied", reason: `launch_${action.runKind}` };
-      return { status: "skipped", reason: result.outcome };
-    }
     await enqueueReviewRun(prReviewId, action.runKind, {
       prompt: action.prompt,
       resumeSessionId: action.resumeSessionId,
+      // Persist why the run was launched: the snapshot's retry budget counts
+      // auto relaunch events, and must not count user-initiated ones.
+      trigger: action.trigger,
     });
     return { status: "applied", reason: `launch_${action.runKind}` };
   } catch (err) {

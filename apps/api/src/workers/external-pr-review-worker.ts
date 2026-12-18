@@ -19,11 +19,10 @@ import { Queue, Worker } from "bullmq";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { repos, prReviews } from "../db/schema.js";
-import { decideRelaunch, parseIntEnv, parseRepoUrl, PrReviewState } from "@optio/shared";
+import { parseIntEnv, parseRepoUrl, PrReviewState } from "@optio/shared";
 import { getGitPlatformForRepo } from "../services/git-token-service.js";
 import {
   launchPrReview,
-  relaunchFailedReview,
   isOptioAuthoredPr,
   preferredReview,
 } from "../services/pr-review-service.js";
@@ -171,30 +170,10 @@ export async function sweepExternalPrs(): Promise<void> {
               continue;
             }
 
-            if (
-              existing.state === PrReviewState.FAILED &&
-              existing.origin === "auto" &&
-              !existing.userEngaged &&
-              (!pr.headSha || pr.headSha === existing.headSha)
-            ) {
-              const maxAutoRereviews =
-                repo.maxAutoResumes ?? parseIntEnv("OPTIO_MAX_AUTO_RESUMES", 10);
-              const decision = decideRelaunch(
-                {
-                  relaunchCount: existing.relaunchCount ?? 0,
-                  relaunchNotBefore: existing.relaunchNotBefore ?? null,
-                },
-                new Date(),
-                maxAutoRereviews,
-              );
-              if (!decision.allow) continue;
-              await relaunchFailedReview({
-                prUrl: pr.url,
-                seenVersion: existing.updatedAt,
-                maxAutoRereviews,
-              });
-              continue;
-            }
+            // Failed reviews stay with the reconciler: it reads the failed
+            // run's error and retry budget. A poll here cannot tell a transient
+            // start failure from a permanent one, and would retry both on
+            // every pass.
 
             // Waiting on CI — promote when CI clears.
             if (existing.state === PrReviewState.WAITING_CI) {

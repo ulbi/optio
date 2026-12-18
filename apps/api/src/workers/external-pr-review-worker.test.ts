@@ -33,10 +33,8 @@ vi.mock("../logger.js", () => ({
 }));
 
 const launchMock = vi.fn();
-const relaunchMock = vi.fn().mockResolvedValue({ outcome: "launched" });
 vi.mock("../services/pr-review-service.js", () => ({
   launchPrReview: (...a: unknown[]) => launchMock(...a),
-  relaunchFailedReview: (...a: unknown[]) => relaunchMock(...a),
   isOptioAuthoredPr: vi.fn().mockResolvedValue(false),
   preferredReview: (a: unknown, b: unknown) => b ?? a,
 }));
@@ -60,7 +58,6 @@ const REPO = {
   reviewEnabled: true,
   externalReviewFilters: null,
   externalReviewWaitForCi: false,
-  maxAutoResumes: 3,
 };
 
 const PR = {
@@ -74,7 +71,7 @@ const PR = {
 
 const UPDATED = new Date("2026-12-07T11:00:00Z");
 
-function failedAutoReview(overrides: Record<string, unknown> = {}) {
+function failedAutoReview() {
   return {
     id: "review-1",
     prUrl: PR.url,
@@ -92,16 +89,12 @@ function failedAutoReview(overrides: Record<string, unknown> = {}) {
     autoSubmitted: false,
     submittedAt: null,
     errorMessage: "RunStartError: the run's start script ended without launching the agent",
-    failureCode: "run_start_empty_output",
-    relaunchCount: 0,
-    relaunchNotBefore: null,
     createdBy: null,
     controlIntent: null,
     reconcileBackoffUntil: null,
     reconcileAttempts: 0,
     createdAt: new Date("2026-12-07T10:00:00Z"),
     updatedAt: UPDATED,
-    ...overrides,
   };
 }
 
@@ -129,20 +122,36 @@ function mockDb(reviews: Review[]) {
   });
 }
 
-describe("sweepExternalPrs — failed auto review relaunch", () => {
+describe("sweepExternalPrs — failed auto reviews are left to the reconciler", () => {
   beforeEach(() => {
     launchMock.mockReset().mockResolvedValue({ review: failedAutoReview(), raced: false });
-    relaunchMock.mockReset().mockResolvedValue({ outcome: "launched" });
     warn.mockReset();
   });
 
-  it("relaunches a failed auto review whose head is unchanged", async () => {
+  it("does not relaunch a failed auto review with a transient start error", async () => {
     mockDb([failedAutoReview()]);
     const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
     await sweepExternalPrs();
-    expect(relaunchMock).toHaveBeenCalledWith(
+    expect(launchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not relaunch a failed auto review with a permanent error", async () => {
+    mockDb([{ ...failedAutoReview(), errorMessage: "model error: repeated rate-limit failures" }]);
+    const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
+    await sweepExternalPrs();
+    expect(launchMock).not.toHaveBeenCalled();
+  });
+
+  it("relaunches a failed auto review when the PR head advanced", async () => {
+    mockDb([failedAutoReview()]);
+    listOpenPullRequestsMock.mockResolvedValue([{ ...PR, headSha: "def456" }]);
+    const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
+    await sweepExternalPrs();
+    expect(launchMock).toHaveBeenCalledTimes(1);
+    expect(launchMock).toHaveBeenCalledWith(
       expect.objectContaining({
         prUrl: PR.url,
+        origin: "auto",
         seenVersion: UPDATED,
       }),
     );
@@ -152,34 +161,20 @@ describe("sweepExternalPrs — failed auto review relaunch", () => {
     mockDb([{ ...failedAutoReview(), origin: "manual" }]);
     const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
     await sweepExternalPrs();
-    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(launchMock).not.toHaveBeenCalled();
   });
 
   it("does not relaunch a failed user-engaged review", async () => {
     mockDb([{ ...failedAutoReview(), userEngaged: true }]);
     const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
     await sweepExternalPrs();
-    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(launchMock).not.toHaveBeenCalled();
   });
 
   it("does not relaunch a queued review", async () => {
     mockDb([{ ...failedAutoReview(), state: "queued" }]);
     const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
     await sweepExternalPrs();
-    expect(relaunchMock).not.toHaveBeenCalled();
-  });
-
-  it("leaves a failed review FAILED with its errorMessage once the relaunch cap is reached", async () => {
-    mockDb([failedAutoReview({ relaunchCount: 3 })]);
-    const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
-    await sweepExternalPrs();
-    expect(relaunchMock).not.toHaveBeenCalled();
-  });
-
-  it("defers a failed review whose relaunch backoff has not elapsed yet", async () => {
-    mockDb([failedAutoReview({ relaunchNotBefore: new Date(Date.now() + 60_000) })]);
-    const { sweepExternalPrs } = await import("./external-pr-review-worker.js");
-    await sweepExternalPrs();
-    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(launchMock).not.toHaveBeenCalled();
   });
 });

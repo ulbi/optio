@@ -321,10 +321,15 @@ function decideFailed(snapshot: WorldSnapshot): PrReviewAction {
   if (snapshot.run.kind !== "pr-review") return { kind: "noop", reason: "wrong_kind" };
   const spec = snapshot.run.spec;
   const status = snapshot.run.status;
-  const transient = isTransientRunStartFailureCode(status.failureCode);
+  const transient =
+    isTransientRunStartFailureCode(status.failureCode) ||
+    (status.errorMessage?.startsWith("RunStartError:") ?? false);
   if (transient && spec.origin === "auto" && !spec.userEngaged) {
     const decision = decideRelaunch(
-      { relaunchCount: status.relaunchCount, relaunchNotBefore: status.relaunchNotBefore },
+      {
+        relaunchCount: Math.max(status.recentAutoRereviewCount, status.relaunchCount),
+        relaunchNotBefore: status.relaunchNotBefore,
+      },
       snapshot.now,
       spec.maxAutoRereviews,
     );

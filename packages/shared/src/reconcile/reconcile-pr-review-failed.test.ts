@@ -1,33 +1,34 @@
 import { describe, it, expect } from "vitest";
 import { reconcilePrReview } from "./reconcile-pr-review.js";
 import type { PrReviewRunSpec, PrReviewRunStatus, PrStatus, Run, WorldSnapshot } from "./types.js";
-import {
-  PrReviewState,
-  PrReviewRunState,
-  TRANSIENT_RUN_START_FAILURE_CODE,
-} from "../types/pr-review.js";
+import { PrReviewState, PrReviewRunState } from "../types/pr-review.js";
 
 const NOW = new Date("2026-12-07T12:00:00Z");
 const ago = (ms: number) => new Date(NOW.getTime() - ms);
 
-function reviewRun(status: Partial<PrReviewRunStatus>): Run {
+const BASE_SPEC: PrReviewRunSpec = {
+  prUrl: "https://github.com/acme/repo/pull/88",
+  prNumber: 88,
+  repoOwner: "acme",
+  repoName: "repo",
+  repoUrl: "https://github.com/acme/repo",
+  workspaceId: null,
+  origin: "auto",
+  userEngaged: false,
+  autoSubmitted: false,
+  headSha: "abc",
+  autoSubmitOnReady: false,
+  maxAutoRereviews: 3,
+};
+
+function reviewRun(
+  status: Partial<PrReviewRunStatus> = {},
+  spec: Partial<PrReviewRunSpec> = {},
+): Run {
   return {
     kind: "pr-review",
     ref: { kind: "pr-review", id: "review-1" },
-    spec: {
-      prUrl: "https://github.com/acme/repo/pull/88",
-      prNumber: 88,
-      repoOwner: "acme",
-      repoName: "repo",
-      repoUrl: "https://github.com/acme/repo",
-      workspaceId: null,
-      origin: "auto",
-      userEngaged: false,
-      autoSubmitted: false,
-      headSha: "abc",
-      autoSubmitOnReady: false,
-      maxAutoRereviews: 3,
-    },
+    spec: { ...BASE_SPEC, ...spec },
     status: {
       state: PrReviewState.FAILED,
       verdict: null,
@@ -35,10 +36,10 @@ function reviewRun(status: Partial<PrReviewRunStatus>): Run {
       fileComments: null,
       submittedAt: null,
       errorMessage: "RunStartError: the run's start script ended without launching the agent",
-      failureCode: TRANSIENT_RUN_START_FAILURE_CODE,
       controlIntent: null,
       latestRunKind: "initial",
       latestRunState: PrReviewRunState.FAILED,
+      failureCode: null,
       recentAutoRereviewCount: 0,
       relaunchCount: 0,
       relaunchNotBefore: null,
@@ -91,7 +92,7 @@ function world(run: Run, extras: Partial<WorldSnapshot> = {}): WorldSnapshot {
 
 describe("reconcilePrReview — FAILED relaunch", () => {
   it("auto review that failed with a transient start error relaunches", () => {
-    const action = reconcilePrReview(world(reviewRun({})));
+    const action = reconcilePrReview(world(reviewRun()));
     expect(action.kind).toBe("launchReviewRun");
     if (action.kind === "launchReviewRun") {
       expect(action.runKind).toBe("rereview");
@@ -100,54 +101,47 @@ describe("reconcilePrReview — FAILED relaunch", () => {
   });
 
   it("manual-origin failed review is not relaunched", () => {
-    const manualRun = reviewRun({});
-    const spec = manualRun.spec as PrReviewRunSpec;
-    const manual: Run = {
-      ...manualRun,
-      spec: { ...spec, origin: "manual" },
-    } as Run;
-    expect(reconcilePrReview(world(manual)).kind).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({}, { origin: "manual" }))).kind).toBe("noop");
   });
 
   it("user-engaged failed review is not relaunched", () => {
-    const run = reviewRun({});
-    const spec = run.spec as PrReviewRunSpec;
-    const engaged: Run = {
-      ...run,
-      spec: { ...spec, userEngaged: true },
-    } as Run;
-    expect(reconcilePrReview(world(engaged)).kind).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({}, { userEngaged: true }))).kind).toBe("noop");
   });
 
   it("non-transient failure is not relaunched", () => {
     expect(
-      reconcilePrReview(
-        world(reviewRun({ errorMessage: "agent crashed with model error", failureCode: null })),
-      ).kind,
+      reconcilePrReview(world(reviewRun({ errorMessage: "agent crashed with model error" }))).kind,
     ).toBe("noop");
-  });
-
-  it("a RunStartError message alone does not count as transient without the failure code", () => {
-    expect(reconcilePrReview(world(reviewRun({ failureCode: null }))).kind).toBe("noop");
   });
 
   it("failed review above the auto-rereview cap is not relaunched", () => {
-    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 3 }))).kind).toBe("noop");
+    expect(reconcilePrReview(world(reviewRun({ recentAutoRereviewCount: 3 }))).kind).toBe("noop");
   });
 
   it("failed review below the cap still relaunches", () => {
-    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 2 }))).kind).toBe("launchReviewRun");
+    expect(reconcilePrReview(world(reviewRun({ recentAutoRereviewCount: 2 }))).kind).toBe(
+      "launchReviewRun",
+    );
   });
 
-  it("failed review at the persistent relaunch cap is not relaunched", () => {
-    expect(reconcilePrReview(world(reviewRun({ relaunchCount: 3 }))).kind).toBe("noop");
+  it("a zero cap disables relaunching even with no retries used", () => {
+    expect(
+      reconcilePrReview(world(reviewRun({ recentAutoRereviewCount: 0 }, { maxAutoRereviews: 0 })))
+        .kind,
+    ).toBe("noop");
   });
 
-  it("failed review inside the relaunch backoff is not relaunched", () => {
+  it("a failed review inside the relaunch backoff is not relaunched", () => {
     expect(
       reconcilePrReview(
-        world(reviewRun({ relaunchCount: 1, relaunchNotBefore: new Date(NOW.getTime() + 30_000) })),
+        world(
+          reviewRun({ relaunchCount: 1, relaunchNotBefore: new Date(NOW.getTime() + 30_000) }),
+        ),
       ).kind,
     ).toBe("noop");
+  });
+
+  it("a failed review without an error message is not relaunched", () => {
+    expect(reconcilePrReview(world(reviewRun({ errorMessage: null }))).kind).toBe("noop");
   });
 });

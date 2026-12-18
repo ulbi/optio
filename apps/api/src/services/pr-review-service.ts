@@ -607,6 +607,8 @@ export async function enqueueReviewRun(
     prContext?: Awaited<ReturnType<typeof fetchPrContext>>;
     repoConfig?: RepoConfigLike;
     createdBy?: string;
+    /** Event trigger for the parent transition; defaults to launch_<kind>. */
+    trigger?: string;
     controllerGrant?: ReviewControllerGrant;
   },
 ): Promise<PrReviewRun> {
@@ -616,9 +618,14 @@ export async function enqueueReviewRun(
       if (existing.state === PrReviewRunState.QUEUED) {
         const parent = await getPrReview(prReviewId);
         if (parent && parent.state !== PrReviewState.REVIEWING)
-          await transitionPrReview(prReviewId, PrReviewState.REVIEWING, `launch_${kind}`, {
-            runId: existing.id,
-          });
+          await transitionPrReview(
+            prReviewId,
+            PrReviewState.REVIEWING,
+            opts.trigger ?? `launch_${kind}`,
+            {
+              runId: existing.id,
+            },
+          );
         const { prReviewRunQueue } = await import("../workers/pr-review-worker.js");
         await prReviewRunQueue.add(
           "process-pr-review-run",
@@ -769,9 +776,12 @@ export async function enqueueReviewRun(
   } else {
     [run] = await db.insert(prReviewRuns).values(values).returning();
     if (review.state !== PrReviewState.REVIEWING) {
-      await transitionPrReview(prReviewId, PrReviewState.REVIEWING, `launch_${kind}`, {
-        runId: run.id,
-      });
+      await transitionPrReview(
+        prReviewId,
+        PrReviewState.REVIEWING,
+        opts.trigger ?? `launch_${kind}`,
+        { runId: run.id },
+      );
     }
   }
   // Pin the fresh head_sha if it drifted.
