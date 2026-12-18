@@ -69,9 +69,7 @@ describe("session terminal setup script readiness gate", () => {
     expect(s).toContain(
       'for i in $(seq 1 60); do [ -f "$OPTIO_READY_MARKER_FILE" ] && break; sleep 1; done',
     );
-    expect(s).toContain(
-      '[ -f "$OPTIO_READY_MARKER_FILE" ] || { echo "Repo not ready"; exit 1; }',
-    );
+    expect(s).toContain('[ -f "$OPTIO_READY_MARKER_FILE" ] || { echo "Repo not ready"; exit 1; }');
     expect(s).not.toContain("[ -f /workspace/.ready ]");
     expect(s).not.toContain('[ -f "/workspace/.ready-$(hostname)" ]');
   });

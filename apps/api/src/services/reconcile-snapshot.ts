@@ -10,6 +10,7 @@ import {
   taskEvents,
   prReviews,
   prReviewRuns,
+  prReviewEvents,
   persistentAgents,
   persistentAgentMessages,
   agentPods,

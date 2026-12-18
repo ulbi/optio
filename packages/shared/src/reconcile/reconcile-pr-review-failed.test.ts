@@ -134,9 +134,7 @@ describe("reconcilePrReview — FAILED relaunch", () => {
   it("a failed review inside the relaunch backoff is not relaunched", () => {
     expect(
       reconcilePrReview(
-        world(
-          reviewRun({ relaunchCount: 1, relaunchNotBefore: new Date(NOW.getTime() + 30_000) }),
-        ),
+        world(reviewRun({ relaunchCount: 1, relaunchNotBefore: new Date(NOW.getTime() + 30_000) })),
       ).kind,
     ).toBe("noop");
   });

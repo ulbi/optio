@@ -354,12 +354,21 @@ describe("a PR whose review requests changes, seen by the watcher first", () => 
     await watcherTick();
     await watcherTick();
 
+    // The inherited PR keeps the reconciler from promoting the task while
+    // the resumed agent is still working.
+    expect(await rowOf(task.id)).toMatchObject({
+      state: "running",
+      prReviewStatus: "changes_requested",
+    });
+    expect((await triggersOf(task.id)).filter((t) => t === "auto_resume_review")).toHaveLength(1);
+    expect(await resumeJobsFor(task.id)).toHaveLength(1);
+
+    await workerFinishesWithPr(task.id);
     expect(await rowOf(task.id)).toMatchObject({
       state: "pr_opened",
       prReviewStatus: "changes_requested",
     });
     expect((await triggersOf(task.id)).filter((t) => t === "auto_resume_review")).toHaveLength(1);
-    expect(await resumeJobsFor(task.id)).toHaveLength(1);
   });
 
   it("records the approval when approved and merged between polls", async () => {
@@ -373,6 +382,7 @@ describe("a PR whose review requests changes, seen by the watcher first", () => 
     });
 
     await workerStartsAgent(task.id);
+    await workerFinishesWithPr(task.id);
 
     // The reviewer approves and merges before the next poll.
     git.getReviews.mockResolvedValue([{ author: "reviewer", state: "APPROVED", body: "" }]);
@@ -400,6 +410,7 @@ describe("a PR whose review requests changes, seen by the watcher first", () => 
     });
 
     await workerStartsAgent(task.id);
+    await workerFinishesWithPr(task.id);
 
     git.getReviews.mockResolvedValue([{ author: "reviewer", state: "APPROVED", body: "" }]);
     checks = PASSING;
@@ -421,6 +432,7 @@ describe("a PR whose review requests changes, seen by the watcher first", () => 
     await watcherTick();
 
     await workerStartsAgent(task.id);
+    await workerFinishesWithPr(task.id);
 
     git.getReviews.mockResolvedValue([{ author: "reviewer", state: "APPROVED", body: "" }]);
     checks = PASSING;
