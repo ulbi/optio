@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
-
+import { READY_MARKER_SETUP } from "../utils/pod-env.js";
 import { buildSessionTerminalSetupScript } from "./session-terminal.js";
 
-const script = () => buildSessionTerminalSetupScript("/workspace/worktree-1", "optio/work-1");
+const script = () =>
+  buildSessionTerminalSetupScript({
+    agentShell: false,
+    sessionId: "session-1",
+    worktreePath: "/workspace/worktree-1",
+    branch: "optio/work-1",
+    shellName: "",
+    terminal: false,
+  });
 
 describe("the session terminal setup script", () => {
   it("registers the credential helper before the fetch and verifies it", () => {
@@ -41,5 +49,42 @@ describe("the session terminal setup script", () => {
     // A failed fetch must not abort the setup: the worktree is still created.
     const atWorktree = s.indexOf("git worktree add");
     expect(atWorktree).toBeGreaterThan(s.indexOf(guard));
+  });
+});
+
+describe("session terminal setup script readiness gate", () => {
+  const build = () =>
+    buildSessionTerminalSetupScript({
+      agentShell: false,
+      sessionId: "session-1",
+      worktreePath: "/workspace/repo",
+      branch: "main",
+      shellName: "session-session-1",
+      terminal: false,
+    });
+
+  it("selects the pod-scoped marker and keeps the flat marker for pods from previous versions", () => {
+    const s = build();
+    expect(s).toContain(READY_MARKER_SETUP[0]);
+    expect(s).toContain(
+      'for i in $(seq 1 60); do [ -f "$OPTIO_READY_MARKER_FILE" ] && break; sleep 1; done',
+    );
+    expect(s).toContain(
+      '[ -f "$OPTIO_READY_MARKER_FILE" ] || { echo "Repo not ready"; exit 1; }',
+    );
+    expect(s).not.toContain("[ -f /workspace/.ready ]");
+    expect(s).not.toContain('[ -f "/workspace/.ready-$(hostname)" ]');
+  });
+
+  it("does not gate the agent shell on a repo readiness marker", () => {
+    const s = buildSessionTerminalSetupScript({
+      agentShell: true,
+      sessionId: "session-1",
+      worktreePath: "/workspace/repo",
+      branch: "main",
+      shellName: "session-session-1-terminal-1",
+      terminal: true,
+    });
+    expect(s).not.toContain("OPTIO_READY_MARKER_FILE");
   });
 });
