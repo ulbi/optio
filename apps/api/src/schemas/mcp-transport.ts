@@ -12,11 +12,11 @@
  */
 import type { z } from "zod";
 
-export const MCP_STDIO_FIELDS = ["command", "args", "installCommand"] as const;
-export const MCP_HTTP_FIELDS = ["url", "headers"] as const;
+const MCP_STDIO_FIELDS = ["command", "args", "installCommand"] as const;
+const MCP_HTTP_FIELDS = ["url", "headers"] as const;
 export const MCP_TRANSPORT_FIELDS = ["transport", ...MCP_HTTP_FIELDS, ...MCP_STDIO_FIELDS] as const;
 
-export type McpTransport = "stdio" | "http";
+type McpTransport = "stdio" | "http";
 
 /** An MCP server's transport-relevant fields (create, patch and manifest shapes agree). */
 export interface McpTransportFields {

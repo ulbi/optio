@@ -1,4 +1,4 @@
-export const REVIEW_CLAIM_LEASE_MS = 5 * 60_000;
+const REVIEW_CLAIM_LEASE_MS = 5 * 60_000;
 
 export interface ReviewEpisodeMarker {
   ciPassReviewed?: unknown;
@@ -11,10 +11,7 @@ export function reviewClaimLeaseUntil(now: Date = new Date()): string {
   return new Date(now.getTime() + REVIEW_CLAIM_LEASE_MS).toISOString();
 }
 
-export function reviewClaimExpired(
-  metadata: ReviewEpisodeMarker | null | undefined,
-  now: Date,
-): boolean {
+function reviewClaimExpired(metadata: ReviewEpisodeMarker | null | undefined, now: Date): boolean {
   const lease = metadata?.ciPassReviewLeaseUntil;
   if (typeof lease !== "string") return false;
   const until = Date.parse(lease);

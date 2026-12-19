@@ -73,11 +73,7 @@ export async function closeObligationsForTask(exec: ObligationExecutor, taskId: 
     .where(and(eq(taskObligations.taskId, taskId), eq(taskObligations.state, "open")));
 }
 
-export async function closeSubagentObligation(
-  exec: ObligationExecutor,
-  taskId: string,
-  childRef: string,
-) {
+async function closeSubagentObligation(exec: ObligationExecutor, taskId: string, childRef: string) {
   await exec
     .update(taskObligations)
     .set({ state: "closed", closedAt: new Date() })
