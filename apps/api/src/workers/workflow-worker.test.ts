@@ -28,6 +28,7 @@ vi.mock("../db/client.js", () => {
 });
 
 vi.mock("../db/schema.js", () => ({
+  tasks: { id: "id", state: "state" },
   workflowRuns: { id: "id", workflowId: "workflow_id", state: "state" },
   workDefinitions: { id: "id", runTarget: "run_target" },
   workflowPods: { id: "id" },
@@ -260,5 +261,56 @@ describe("shouldRetryWorkflowProvisioning", () => {
     expect(shouldRetryWorkflowProvisioning(new Error("boom"), false, "running")).toBe(true);
     const err = new RunStartError("empty", "", { emptyOutput: true, attempts: 3 });
     expect(shouldRetryWorkflowProvisioning(err, true, "queued")).toBe(false);
+  });
+
+  it("retries a transient error while the run is running and no execution was attempted", () => {
+    expect(
+      shouldRetryWorkflowProvisioning(new Error("Temporary pod timeout"), false, "running"),
+    ).toBe(true);
+  });
+
+  it("never retries after the agent execution started", () => {
+    expect(
+      shouldRetryWorkflowProvisioning(new Error("Temporary pod timeout"), true, "running"),
+    ).toBe(false);
+  });
+
+  it("never retries unless the run is still running", () => {
+    for (const state of ["queued", "failed", "completed", "cancelled"]) {
+      expect(
+        shouldRetryWorkflowProvisioning(new Error("Temporary pod timeout"), false, state),
+      ).toBe(false);
+    }
+  });
+
+  it("does not provision-retry non-retryable provisioning errors", () => {
+    expect(
+      shouldRetryWorkflowProvisioning(
+        new Error("Secret not found: ANTHROPIC_API_KEY (scope: global)"),
+        false,
+        "running",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not provision-retry duplicate MCP names or Codex sign-in errors", () => {
+    expect(
+      shouldRetryWorkflowProvisioning(
+        new Error(
+          'Duplicate MCP name "demo" from global MCP server (a) and connection (b). Rename one.',
+        ),
+        false,
+        "running",
+      ),
+    ).toBe(false);
+    expect(
+      shouldRetryWorkflowProvisioning(
+        new Error(
+          "Codex pods no longer support app-server sign-in. Pick an OpenAI API key or Bedrock.",
+        ),
+        false,
+        "running",
+      ),
+    ).toBe(false);
   });
 });

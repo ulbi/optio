@@ -1081,10 +1081,31 @@
       "breakpoints": true
     },
     {
-      "idx": 151,
+      "idx": 154,
       "version": "7",
       "when": 1797219300000,
       "tag": "1797219300_pr_review_submit_claim",
+      "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "7",
+      "when": 1797219300001,
+      "tag": "1797219300_provisioning_retry",
+      "breakpoints": true
+    },
+    {
+      "idx": 156,
+      "version": "7",
+      "when": 1797260000000,
+      "tag": "1797260000_agent_pods_workload_ensured",
+      "breakpoints": true
+    },
+    {
+      "idx": 157,
+      "version": "7",
+      "when": 1797260100000,
+      "tag": "1797260100_task_attempt_token",
       "breakpoints": true
     }
   ]

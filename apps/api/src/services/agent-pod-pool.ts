@@ -1,4 +1,3 @@
-import { isPodNotFound } from "../utils/pod-status.js";
 /**
  * The verbs every agent pod pool shares, over the one pod table
  * (`agent_pods`). A pool is what pods are shared across — a repo's pods, a
@@ -8,16 +7,17 @@ import { isPodNotFound } from "../utils/pod-status.js";
  * workflow-pool-service: Jobs; persistent-agent-pool-service: warm windows);
  * picking a pod, the row's lifecycle, slots, and count repair live here.
  */
-import { and, asc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { parseIntEnv, type ContainerHandle } from "@optio/shared";
 import { db } from "../db/client.js";
-import { agentPods, podHealthEvents } from "../db/schema.js";
-import { getRuntime } from "./container-service.js";
+import { agentPods } from "../db/schema.js";
 import { logger } from "../logger.js";
 import { isUniqueViolation } from "../utils/db-errors.js";
+import { updatedAtMatches } from "../utils/pg-timestamp.js";
 import { preservedWorktreeRetentionMs } from "./preserved-worktree-retention.js";
-import { recordPodHealthEvent } from "../telemetry/metrics.js";
-import { emitPodHealthEventLog } from "../telemetry/logs.js";
+import { markPodRecovered, observePod, podNameOf, statefulSetOwnsRow } from "./pod-state-writer.js";
+
+export { podNameOf } from "./pod-state-writer.js";
 
 export type PodPool = "repo" | "standalone" | "persistent-agent";
 export type AgentPod = typeof agentPods.$inferSelect;
@@ -79,14 +79,11 @@ export function podHandle(pod: Pick<AgentPod, "podId" | "podName">): ContainerHa
 }
 
 async function isRunning(pod: AgentPod): Promise<boolean> {
-  if (!pod.podName) return false;
-  try {
-    return (await getRuntime().status(podHandle(pod))).state === "running";
-  } catch (err) {
-    if (isPodNotFound(err)) return false;
-    // An API outage is not evidence that the workload has disappeared.
-    throw err;
-  }
+  const observation = await observePod(pod);
+  if (observation.kind === "status") return observation.state === "running";
+  if (observation.kind === "not_found") return false;
+  // An API outage is not evidence that the workload has disappeared.
+  throw observation.error;
 }
 
 export interface PickPodOpts {
@@ -159,8 +156,10 @@ export async function pickPod(
   opts: PickPodOpts,
   attempt = 0,
 ): Promise<AgentPod> {
-  const take = async (pod: AgentPod): Promise<AgentPod | null> =>
-    opts.reserveSlot ? takeFreeSlot(pod.id, opts.maxAgentsPerPod) : pod;
+  const take = async (pod: AgentPod): Promise<AgentPod | null> => {
+    const usable = await normalizeReadyPodName(pod);
+    return opts.reserveSlot ? takeFreeSlot(usable.id, opts.maxAgentsPerPod) : usable;
+  };
   // After losing a pod's last slot: the rows read so far are stale. Losing is
   // not a creation race (others got somewhere), so those retries start over.
   const pickAgain = () => pickPod(pool, poolKey, opts, 0);
@@ -187,19 +186,24 @@ export async function pickPod(
     return opts.restore.recreate(pod);
   };
 
+  let recoveryError: Error | null = null;
   if (opts.preferredPodId) {
     const preferred = await getPod(opts.preferredPodId);
     if (
-      preferred &&
+      preferred?.state === "ready" &&
+      (preferred.managedBy !== "statefulset" || preferred.workloadEnsured === true) &&
       preferred.pool === pool &&
       preferred.poolKey === poolKey &&
       preferred.isolationKey === opts.isolationKey &&
       preferred.activeCount < opts.maxAgentsPerPod
     ) {
-      const healed = preferred.state === "error" ? await healErrorRow(preferred) : preferred;
-      if (healed?.state === "ready" && (await isRunning(healed))) {
-        const taken = await take(healed);
-        if (taken) return taken;
+      try {
+        if (await isRunning(preferred)) {
+          const taken = await take(preferred);
+          if (taken) return taken;
+        }
+      } catch (err) {
+        recoveryError = err instanceof Error ? err : new Error(String(err));
       }
     }
   }
@@ -222,15 +226,31 @@ export async function pickPod(
   // The reaper owns its ordinals until the cluster operation succeeds.
   // In particular, do not create a higher ordinal under a shrinking set.
   if (pods.some((p) => p.state === "terminating")) throw new Error(RETIRING);
+  // A row that cannot be put in service must not hide the healthy ones behind
+  // it: remember why it failed and keep looking, throwing only if nothing else
+  // in the pool can be used.
   for (const pod of pods) {
-    if (pod.state === "ready" && pod.podName && pod.activeCount < opts.maxAgentsPerPod) {
-      if (await isRunning(pod)) {
+    if (pod.state === "ready" && pod.activeCount < opts.maxAgentsPerPod) {
+      if (pod.managedBy === "statefulset" && !(await statefulSetOwnsRow(pod))) {
+        recoveryError ??= new Error("Pod is recovering; its persistent workspace is retained");
+        continue;
+      }
+      if (!podNameOf(pod)) continue;
+      let running = false;
+      try {
+        running = await isRunning(pod);
+      } catch (err) {
+        recoveryError ??= err instanceof Error ? err : new Error(String(err));
+        continue;
+      }
+      if (running) {
         return (await take(pod)) ?? pickAgain();
       }
       if (pod.managedBy === "statefulset") {
         const restored = await restoreIfGone(pod);
         if (restored) return (await take(restored)) ?? pickAgain();
-        throw new Error("Pod is recovering; its persistent workspace is retained");
+        recoveryError ??= new Error("Pod is recovering; its persistent workspace is retained");
+        continue;
       }
       await deletePod(pod.id);
     } else if (pod.state === "provisioning") {
@@ -247,16 +267,27 @@ export async function pickPod(
       );
       await deletePod(pod.id);
     } else if (pod.state === "error") {
-      const healed = await healErrorRow(pod);
-      if (healed) return (await take(healed)) ?? pickAgain();
+      try {
+        const healed = await healErrorRow(pod);
+        if (healed) return (await take(healed)) ?? pickAgain();
+        const fresh = await getPod(pod.id);
+        if (fresh && fresh.state === "ready" && podNameOf(fresh) && (await isRunning(fresh))) {
+          return (await take(fresh)) ?? pickAgain();
+        }
+      } catch (err) {
+        recoveryError ??= err instanceof Error ? err : new Error(String(err));
+        continue;
+      }
       if (pod.managedBy === "statefulset") {
         const restored = await restoreIfGone(pod);
         if (restored) return (await take(restored)) ?? pickAgain();
-        throw new Error("Pod needs recovery; its persistent workspace is retained");
+        recoveryError ??= new Error("Pod needs recovery; its persistent workspace is retained");
+        continue;
       }
       await deletePod(pod.id);
     }
   }
+  if (recoveryError) throw recoveryError;
 
   const live = await db
     .select()
@@ -271,7 +302,9 @@ export async function pickPod(
     .orderBy(asc(agentPods.activeCount));
   if (live.some((p) => p.state === "terminating")) throw new Error(RETIRING);
   if (live.length >= opts.maxPodInstances) {
-    const busy = live.find((p) => p.state === "ready");
+    const busy = live.find(
+      (p) => p.state === "ready" && (p.managedBy !== "statefulset" || p.workloadEnsured === true),
+    );
     const coming = live.find((p) => p.state === "provisioning");
     if (opts.reserveSlot) {
       // A full pod is shared only when no pod has a slot and none is coming
@@ -286,9 +319,12 @@ export async function pickPod(
           await deletePod(coming.id);
         return pickAgain();
       }
-      if (busy) return (await acquireSlot(busy.id)) ?? pickAgain();
+      if (busy) {
+        const named = await normalizeReadyPodName(busy);
+        return (await acquireSlot(named.id)) ?? pickAgain();
+      }
     }
-    if (busy) return busy;
+    if (busy) return normalizeReadyPodName(busy);
     if (coming) {
       const ready = (await restoreIfGone(coming)) ?? (await waitForProvisioning(coming));
       if (ready) return ready;
@@ -315,87 +351,45 @@ export async function pickPod(
   return (await take(created)) ?? pickAgain();
 }
 
-/** A named StatefulSet repo pod is the only error row this pool may revive. */
-function namedStatefulSetRepoPod(
-  pod: AgentPod,
-): pod is AgentPod & { podName: string; statefulSetName: string } {
-  return (
-    pod.pool === "repo" &&
-    pod.managedBy === "statefulset" &&
-    typeof pod.podName === "string" &&
-    typeof pod.statefulSetName === "string"
-  );
-}
-
 /**
- * Revive a stale error row only while the workload it observed is still the
- * one named by the row. A status read can be slow: the health sweep may have
- * moved the row to `provisioning` (404) or retirement/deletion may have
- * claimed it meanwhile. The update is therefore conditional on the error
- * state, the observed pod identity and the row version (`updatedAt`, which
- * also changes when a same-name recreation fails back to `error`), and a lost
- * race re-reads the row instead of overwriting the newer owner's state. Bare
- * pods (whose creator or
- * the cleanup worker commits to destroying them) and the other pools keep
- * their own recovery lifecycle.
+ * A ready StatefulSet row's pod name can be derived from its controller and
+ * ordinal even when the create failed before writing it. Persist it so
+ * callers holding the row (and health records) have the real pod name.
  */
-async function healErrorRow(pod: AgentPod): Promise<AgentPod | null> {
-  if (pod.state !== "error" || !namedStatefulSetRepoPod(pod)) return null;
-  if (!(await isRunning(pod))) return null;
-  const [row] = await db
+async function normalizeReadyPodName(pod: AgentPod): Promise<AgentPod> {
+  if (pod.podName || pod.state !== "ready") return pod;
+  if (pod.managedBy !== "statefulset") return pod;
+  if (!(await statefulSetOwnsRow(pod))) return pod;
+  const podName = podNameOf(pod);
+  if (!podName) return pod;
+  const [updated] = await db
     .update(agentPods)
-    .set({ state: "ready", errorMessage: null, updatedAt: new Date() })
+    .set({ podName, updatedAt: new Date() })
     .where(
       and(
         eq(agentPods.id, pod.id),
-        eq(agentPods.state, "error"),
-        eq(agentPods.pool, "repo"),
-        eq(agentPods.managedBy, "statefulset"),
-        eq(agentPods.podName, pod.podName),
-        eq(agentPods.statefulSetName, pod.statefulSetName),
-        pod.podId ? eq(agentPods.podId, pod.podId) : isNull(agentPods.podId),
-        // DB-default timestamps carry microseconds; the row we read has millisecond Date precision.
-        sql`date_trunc('milliseconds', ${agentPods.updatedAt}) = ${pod.updatedAt.toISOString()}::timestamptz`,
+        eq(agentPods.state, "ready"),
+        eq(agentPods.workloadEnsured, true),
       ),
     )
     .returning();
-  if (row) {
-    await db.insert(podHealthEvents).values({
-      repoPodId: row.id,
-      repoUrl: row.poolKey,
-      eventType: "healthy",
-      podName: row.podName,
-      message: "Pod recovered",
-    });
-    recordPodHealthEvent("healthy", row.poolKey);
-    emitPodHealthEventLog("healthy", row.podName ?? "unknown", row.poolKey);
-    logger.info(
-      {
-        podId: row.id,
-        podName: row.podName,
-        pool: row.pool,
-        poolKey: row.poolKey,
-        state: row.state,
-        message: "Pod recovered",
-      },
-      "Pod recovered",
-    );
-    return row;
-  }
+  return updated ?? (await getPod(pod.id)) ?? pod;
+}
 
-  // Someone else moved the row while the status was in flight. Only hand out
-  // a row another healer made ready for this same pod; leave every other
-  // state (provisioning, terminating, replacement pod, gone) to its owner.
-  const latest = await getPod(pod.id);
-  if (
-    latest?.state === "ready" &&
-    namedStatefulSetRepoPod(latest) &&
-    latest.podName === pod.podName &&
-    latest.podId === pod.podId
-  ) {
-    return latest;
-  }
-  return null;
+async function healErrorRow(pod: AgentPod): Promise<AgentPod | null> {
+  if (pod.state !== "error") return null;
+  // Only StatefulSet-managed rows have a workload owner that keeps them running;
+  // a bare pod cannot be revived while its creator or cleanup is destroying it.
+  if (pod.managedBy !== "statefulset") return null;
+  if (!(await statefulSetOwnsRow(pod))) return null;
+  const podName = podNameOf(pod);
+  if (!podName) return null;
+  if (!(await isRunning({ ...pod, podName }))) return null;
+  return markPodRecovered(pod.id, {
+    podName,
+    fromStates: ["error"],
+    expectedUpdatedAt: pod.updatedAt,
+  });
 }
 
 /** Block until a provisioning pod is ready (or failed, or gone). */
@@ -456,20 +450,48 @@ export async function markPodReady(
   const [row] = await db
     .update(agentPods)
     .set({ podName: where.podName, podId: where.podId, state: "ready", updatedAt: new Date() })
-    .where(and(eq(agentPods.id, podId), ne(agentPods.state, "terminating")))
+    .where(and(eq(agentPods.id, podId), eq(agentPods.state, "provisioning")))
     .returning();
-  if (!row) throw new Error(`Pod record ${podId} disappeared`);
-  return row;
+  if (row) return row;
+  const existing = await getPod(podId);
+  if (existing && existing.state === "ready" && existing.podName === where.podName) {
+    return existing;
+  }
+  throw new Error(`Pod record ${podId} disappeared`);
 }
 
 /** The pod is being provisioned again under its existing row. Null when the row is gone. */
-export async function markPodProvisioning(podId: string): Promise<AgentPod | null> {
+export async function markPodProvisioning(
+  podId: string,
+  expectedUpdatedAt: Date,
+): Promise<AgentPod | null> {
   const [row] = await db
     .update(agentPods)
-    .set({ state: "provisioning", errorMessage: null, updatedAt: new Date() })
-    .where(and(eq(agentPods.id, podId), ne(agentPods.state, "terminating")))
+    .set({
+      state: "provisioning",
+      errorMessage: null,
+      workloadEnsured: false,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(agentPods.id, podId),
+        ne(agentPods.state, "terminating"),
+        updatedAtMatches(agentPods.updatedAt, expectedUpdatedAt),
+      ),
+    )
     .returning();
-  return row ?? null;
+  if (row) return row;
+  const current = await getPod(podId);
+  return current?.state === "provisioning" ? current : null;
+}
+
+/** The row's revision has been applied to its workload (StatefulSet). */
+export async function markWorkloadEnsured(podId: string): Promise<void> {
+  await db
+    .update(agentPods)
+    .set({ workloadEnsured: true, updatedAt: new Date() })
+    .where(and(eq(agentPods.id, podId), inArray(agentPods.state, ["provisioning", "error"])));
 }
 
 /** The pod could not be provisioned. */
@@ -477,7 +499,16 @@ export async function markPodError(podId: string, err: unknown): Promise<void> {
   await db
     .update(agentPods)
     .set({ state: "error", errorMessage: String(err), updatedAt: new Date() })
-    .where(and(eq(agentPods.id, podId), ne(agentPods.state, "terminating")));
+    .where(and(eq(agentPods.id, podId), inArray(agentPods.state, ["provisioning", "error"])));
+}
+
+export async function markCachePvcBound(podId: string, pvcName: string): Promise<AgentPod | null> {
+  const [row] = await db
+    .update(agentPods)
+    .set({ cachePvcName: pvcName, cachePvcState: "bound", updatedAt: new Date() })
+    .where(and(eq(agentPods.id, podId), eq(agentPods.state, "provisioning")))
+    .returning();
+  return row ?? null;
 }
 
 export async function getPod(id: string): Promise<AgentPod | null> {
@@ -552,7 +583,7 @@ export async function releaseSlot(podId: string): Promise<AgentPod | null> {
       activeCount: sql`GREATEST(${agentPods.activeCount} - 1, 0)`,
       updatedAt: new Date(),
     })
-    .where(eq(agentPods.id, podId))
+    .where(and(eq(agentPods.id, podId), eq(agentPods.state, "ready")))
     .returning();
   return row ?? null;
 }
