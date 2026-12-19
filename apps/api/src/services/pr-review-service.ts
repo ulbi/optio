@@ -84,11 +84,23 @@ export async function transitionPrReview(
   if (opts?.expectedStates && !opts.expectedStates.includes(fromState)) return null;
   if (fromState === to) return current;
 
+  const pendingClaim =
+    fromState === PrReviewState.SUBMITTED && current.submitClaimToken != null;
+  const claimClear = pendingClaim
+    ? {
+        submittedAt: null,
+        submitClaimToken: null,
+        submitClaimExpiresAt: null,
+        submitClaimFromState: null,
+        ...(to === PrReviewState.STALE ? { origin: "manual", userEngaged: true } : {}),
+      }
+    : {};
   const [updated] = await db
     .update(prReviews)
     .set({
       state: to,
       updatedAt: new Date(),
+      ...claimClear,
       ...(opts?.failureCode !== undefined
         ? {
             errorMessage: to === PrReviewState.FAILED ? (opts.message ?? null) : undefined,
@@ -1014,20 +1026,15 @@ export async function parseReviewOutput(runId: string, draftFile = ""): Promise<
     repoConfig?.externalReviewMode === "on_pr_post"
   ) {
     try {
-      await submitReview(review.id);
-      await db
-        .update(prReviews)
-        .set({ autoSubmitted: true, updatedAt: new Date() })
-        .where(eq(prReviews.id, review.id));
+      await submitReview(review.id, undefined, { autoSubmit: true });
       logger.info({ prReviewId: review.id }, "Review auto-submitted (on_pr_post)");
     } catch (err) {
       // The reconciler may have won the claim between our read and our call.
-      // That is a successful auto-submit, not a failure; only mark the flag
-      // (no updatedAt bump — it would invalidate the winner's CAS writes).
+      // Whether its submission actually reached GitHub is decided there —
+      // `submitted` alone can also be an in-flight claim that later releases.
       const [current] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
       if (current?.state === PrReviewState.SUBMITTED) {
-        await db.update(prReviews).set({ autoSubmitted: true }).where(eq(prReviews.id, review.id));
-        logger.info({ prReviewId: review.id }, "Review auto-submitted by reconciler (on_pr_post)");
+        logger.info({ prReviewId: review.id }, "Review submission owned by another caller");
       } else {
         logger.warn({ err, prReviewId: review.id }, "Auto-submit failed — left in ready state");
       }
@@ -1059,49 +1066,219 @@ function extractVerdictJson(
 
 // ── Submit review ──────────────────────────────────────────────────────────
 
-/**
- * Release a claim whose GitHub call failed, so the review can be retried.
- * The claim is keyed on its submittedAt timestamp: a newer claim (or a review
- * moved on by someone else) is never overwritten by a failed older call.
- */
-async function releaseReviewSubmissionClaim(
+interface SubmitClaim {
+  review: PrReview;
+  fromState: PrReviewState;
+  claimedAt: Date;
+  claimToken: string;
+  expiresAt: Date;
+}
+
+function submitTimeoutMs(): number {
+  const configured = Number(process.env.OPTIO_PR_REVIEW_SUBMIT_TIMEOUT_MS);
+  return configured > 0 ? configured : 30000;
+}
+
+function submitLeaseMs(): number {
+  const configured = Number(process.env.OPTIO_PR_REVIEW_SUBMIT_LEASE_MS);
+  return configured > 0 ? configured : 120000;
+}
+
+async function claimReviewSubmission(
   id: string,
-  fromState: PrReviewState,
-  claimedAt: Date,
-): Promise<void> {
-  const [released] = await db
+  expectedStates: readonly PrReviewState[],
+  userId?: string,
+): Promise<SubmitClaim | null> {
+  const claimedAt = new Date();
+  const claimToken = randomUUID();
+  const expiresAt = new Date(claimedAt.getTime() + submitLeaseMs());
+  return db.transaction(async (tx) => {
+    const [current] = await tx.select().from(prReviews).where(eq(prReviews.id, id)).for("update");
+    if (!current) return null;
+    const fromState = current.state as PrReviewState;
+    if (!expectedStates.includes(fromState)) return null;
+
+    const [updated] = await tx
+      .update(prReviews)
+      .set({
+        state: PrReviewState.SUBMITTED,
+        submittedAt: claimedAt,
+        updatedAt: new Date(),
+        submitClaimToken: claimToken,
+        submitClaimExpiresAt: expiresAt,
+        submitClaimFromState: fromState,
+      })
+      .where(and(eq(prReviews.id, id), eq(prReviews.state, fromState)))
+      .returning();
+    if (!updated) return null;
+
+    await tx.insert(prReviewEvents).values({
+      prReviewId: id,
+      fromState,
+      toState: PrReviewState.SUBMITTED,
+      trigger: "user_submit",
+      userId: userId ?? null,
+    });
+    return { review: updated, fromState, claimedAt, claimToken, expiresAt };
+  });
+}
+
+function isAmbiguousSubmitError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === "number" && (status >= 500 || status === 408 || status === 429)) return true;
+  const code = (err as { code?: unknown }).code;
+  if (
+    typeof code === "string" &&
+    /^(ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|UND_ERR_)/.test(code)
+  ) {
+    return true;
+  }
+  return /timed? ?out|timeout|aborted|socket hang up|connection reset|network/i.test(err.message);
+}
+
+async function submitWithTimeout<T>(operation: () => Promise<T>, timeoutMs: number): Promise<T> {
+  const pending = operation();
+  pending.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Review submission timed out after ${timeoutMs}ms`);
+          err.name = "TimeoutError";
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function markSubmitUncertain(id: string, claim: SubmitClaim, err: unknown): Promise<void> {
+  try {
+    await db
+      .update(prReviews)
+      .set({
+        submitClaimExpiresAt: new Date(),
+        errorMessage: err instanceof Error ? err.message : String(err),
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(prReviews.id, id),
+          eq(prReviews.state, PrReviewState.SUBMITTED),
+          eq(prReviews.submitClaimToken, claim.claimToken),
+        ),
+      );
+  } catch (updateErr) {
+    logger.warn({ err: updateErr, prReviewId: id }, "Failed to mark submit claim uncertain");
+  }
+}
+
+async function finalizeSubmitClaim(
+  id: string,
+  claim: SubmitClaim,
+  markAutoSubmitted: boolean,
+): Promise<PrReview> {
+  const [updated] = await db
     .update(prReviews)
-    .set({ state: fromState, submittedAt: null, updatedAt: new Date() })
+    .set({
+      submitClaimToken: null,
+      submitClaimExpiresAt: null,
+      submitClaimFromState: null,
+      updatedAt: new Date(),
+      ...(markAutoSubmitted ? { autoSubmitted: true } : {}),
+    })
     .where(
       and(
         eq(prReviews.id, id),
         eq(prReviews.state, PrReviewState.SUBMITTED),
-        eq(prReviews.submittedAt, claimedAt),
+        eq(prReviews.submitClaimToken, claim.claimToken),
       ),
     )
     .returning();
-  // Someone already moved the review on (a new run, a cancel): leave it be.
-  if (!released) return;
-  await db.insert(prReviewEvents).values({
-    prReviewId: id,
-    fromState: PrReviewState.SUBMITTED,
-    toState: fromState,
-    trigger: "submit_failed",
-  });
+  if (updated) return updated;
+  const [current] = await db.select().from(prReviews).where(eq(prReviews.id, id));
+  return current ?? { ...claim.review, autoSubmitted: markAutoSubmitted || claim.review.autoSubmitted };
+}
+
+async function releaseReviewSubmissionClaim(
+  id: string,
+  claim: SubmitClaim,
+): Promise<void> {
+  const tryRelease = async (targetState: PrReviewState) => {
+    return db.transaction(async (tx) => {
+      const [released] = await tx
+        .update(prReviews)
+        .set({
+          state: targetState,
+          submittedAt: null,
+          submitClaimToken: null,
+          submitClaimExpiresAt: null,
+          submitClaimFromState: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(prReviews.id, id),
+            eq(prReviews.state, PrReviewState.SUBMITTED),
+            eq(prReviews.submitClaimToken, claim.claimToken),
+          ),
+        )
+        .returning();
+      if (!released) return null;
+      await tx.insert(prReviewEvents).values({
+        prReviewId: id,
+        fromState: PrReviewState.SUBMITTED,
+        toState: targetState,
+        trigger: "submit_failed",
+      });
+      return targetState;
+    });
+  };
+
+  let targetState: PrReviewState | null;
+  try {
+    targetState = await tryRelease(claim.fromState);
+  } catch (err) {
+    if (claim.fromState === PrReviewState.READY && isUniqueViolation(err)) {
+      targetState = await tryRelease(PrReviewState.STALE);
+    } else {
+      throw err;
+    }
+  }
+  if (!targetState) return;
+
   await publishEvent({
     type: "pr_review:state_changed" as never,
     prReviewId: id,
     fromState: PrReviewState.SUBMITTED,
-    toState: fromState,
+    toState: targetState,
     trigger: "submit_failed",
     timestamp: new Date().toISOString(),
   }).catch(() => {});
   await enqueueReconcile({ kind: "pr-review", id }, { reason: "submit_failed" }).catch(() => {});
 }
 
+export function queuedReviewRunPolicy(review: {
+  state: string;
+  submitClaimToken?: string | null;
+}): "wait" | "cancel" | "run" {
+  if (review.state === PrReviewState.CANCELLED) return "cancel";
+  if (review.state === PrReviewState.SUBMITTED) {
+    return review.submitClaimToken ? "wait" : "cancel";
+  }
+  return "run";
+}
+
 export async function submitReview(
   id: string,
   userId?: string,
+  opts?: { autoSubmit?: boolean },
 ): Promise<{ review: PrReview; reviewUrl?: string }> {
   const [review] = await db.select().from(prReviews).where(eq(prReviews.id, id));
   if (!review) throw new Error("PR review not found");
@@ -1110,30 +1287,29 @@ export async function submitReview(
     throw new Error(`Cannot submit review in ${review.state} state`);
   }
 
-  // The atomic claim is the deduplication gate: only the caller whose guarded
-  // UPDATE wins contacts GitHub. Both automatic submit paths go through here.
-  const claimedAt = new Date();
-  const claimed = await transitionPrReview(id, PrReviewState.SUBMITTED, "user_submit", {
-    userId,
-    expectedStates: submittable,
-    submittedAt: claimedAt,
-  });
-  if (!claimed) throw new Error(`Cannot submit review in ${review.state} state`);
-
   const repoUrl = review.repoUrl;
   const { platform, ri } = await getGitPlatformForRepo(repoUrl, {
     userId,
     server: !userId,
   });
 
+  const claim = await claimReviewSubmission(id, submittable, userId);
+  if (!claim) {
+    const [current] = await db
+      .select({ state: prReviews.state })
+      .from(prReviews)
+      .where(eq(prReviews.id, id));
+    throw new Error(`Cannot submit review in ${current?.state ?? "unknown"} state`);
+  }
+
+  const claimed = claim.review;
   const eventMap: Record<string, "APPROVE" | "REQUEST_CHANGES" | "COMMENT"> = {
     approve: "APPROVE",
     request_changes: "REQUEST_CHANGES",
     comment: "COMMENT",
   };
-  const event = eventMap[review.verdict ?? "comment"] ?? "COMMENT";
-
-  const comments = (review.fileComments ?? [])
+  const event = eventMap[claimed.verdict ?? "comment"] ?? "COMMENT";
+  const comments = (claimed.fileComments ?? [])
     .filter((c) => c.path && c.body)
     .map((c) => ({
       path: c.path,
@@ -1144,20 +1320,51 @@ export async function submitReview(
 
   let result: { url: string };
   try {
-    result = await platform.submitReview(ri, review.prNumber, {
-      event,
-      body: review.summary ?? "Review by Optio",
-      commitId: review.headSha,
-      comments: comments.length > 0 ? comments : undefined,
-    });
+    result = await submitWithTimeout(
+      () =>
+        platform.submitReview(ri, claimed.prNumber, {
+          event,
+          body: claimed.summary ?? "Review by Optio",
+          commitId: claimed.headSha,
+          comments: comments.length > 0 ? comments : undefined,
+        }),
+      submitTimeoutMs(),
+    );
   } catch (err) {
-    // The claim was written before the call. Release it under the claim's
-    // timestamp so a retry can post once; never release a newer claim.
-    await releaseReviewSubmissionClaim(id, review.state as PrReviewState, claimedAt);
+    if (isAmbiguousSubmitError(err)) {
+      await markSubmitUncertain(id, claim, err);
+      throw err;
+    }
+    try {
+      await releaseReviewSubmissionClaim(id, claim);
+    } catch (releaseErr) {
+      const original = err instanceof Error ? err.message : String(err);
+      const release = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+      const combined = new Error(`${original}; failed to release review submission claim: ${release}`);
+      (combined as { cause?: unknown }).cause = releaseErr;
+      throw combined;
+    }
     throw err;
   }
 
-  return { review: claimed, reviewUrl: result.url };
+  const markAutoSubmitted =
+    opts?.autoSubmit === true && claimed.origin === "auto" && !claimed.userEngaged;
+  const updated = await finalizeSubmitClaim(id, claim, markAutoSubmitted);
+
+  await publishEvent({
+    type: "pr_review:state_changed" as never,
+    prReviewId: id,
+    fromState: claim.fromState,
+    toState: PrReviewState.SUBMITTED,
+    trigger: "user_submit",
+    timestamp: new Date().toISOString(),
+  }).catch(() => {});
+  await enqueueReconcile(
+    { kind: "pr-review", id },
+    { reason: `transition:${PrReviewState.SUBMITTED}` },
+  ).catch(() => {});
+
+  return { review: updated, reviewUrl: result.url };
 }
 
 // ── Re-review ──────────────────────────────────────────────────────────────

@@ -188,6 +188,8 @@ export interface PrReviewRunStatus {
   summary: string | null;
   fileComments: PrReviewFileComment[] | null;
   submittedAt: Date | null;
+  submitClaimToken?: string | null;
+  submitClaimExpiresAt?: Date | null;
   errorMessage: string | null;
   failureCode: string | null;
   controlIntent: PrReviewControlIntent | null;

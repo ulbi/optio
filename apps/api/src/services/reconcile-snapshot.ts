@@ -905,6 +905,8 @@ async function buildPrReviewStatus(
     summary: row.summary ?? null,
     fileComments: row.fileComments ?? null,
     submittedAt: row.submittedAt ?? null,
+    submitClaimToken: row.submitClaimToken ?? null,
+    submitClaimExpiresAt: row.submitClaimExpiresAt ?? null,
     // The worker writes a start failure to the run and the event, not to the
     // parent row: transitionPrReview only stamps state and updatedAt.
     errorMessage:
