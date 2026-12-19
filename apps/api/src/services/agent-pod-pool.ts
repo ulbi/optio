@@ -378,9 +378,9 @@ async function normalizeReadyPodName(pod: AgentPod): Promise<AgentPod> {
 
 async function healErrorRow(pod: AgentPod): Promise<AgentPod | null> {
   if (pod.state !== "error") return null;
-  // Only StatefulSet-managed rows have a workload owner that keeps them running;
-  // a bare pod cannot be revived while its creator or cleanup is destroying it.
-  if (pod.managedBy !== "statefulset") return null;
+  // Only a named StatefulSet repo pod has a workload owner that keeps it
+  // running; bare pods and the other pools keep their own recovery lifecycle.
+  if (pod.pool !== "repo" || pod.managedBy !== "statefulset") return null;
   if (!(await statefulSetOwnsRow(pod))) return null;
   const podName = podNameOf(pod);
   if (!podName) return null;

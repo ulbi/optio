@@ -804,8 +804,17 @@ describe("a repo pod whose StatefulSet no longer exists is provisioned again und
     const repo = nextRepo();
     const first = await pick(repo);
     // The row is in error while its pod still runs; then the StatefulSet and
-    // its pod disappear behind Optio's back.
-    await podPool.markPodError(first.id, new Error("Pod crashed: container died"));
+    // its pod disappear behind Optio's back. markPodError only transitions
+    // provisioning/error rows (a late worker must not overwrite a healed row),
+    // so a crash of an in-service pod is recorded directly here.
+    await db
+      .update(agentPods)
+      .set({
+        state: "error",
+        errorMessage: "Pod crashed: container died",
+        updatedAt: new Date(),
+      })
+      .where(eq(agentPods.id, first.id));
     deleteStatefulSet(first.statefulSetName!);
 
     // The stale healing pick starts its status read while the pod was running.
@@ -829,7 +838,10 @@ describe("a repo pod whose StatefulSet no longer exists is provisioned again und
       });
 
       gate.release();
-      await expect(staleHeal).rejects.toThrow("ensureStatefulSet failed");
+      // The stale recreate loses the row's updatedAt CAS to the failed
+      // same-name recreate (error -> provisioning -> error bumped the version),
+      // so it cannot touch the row and reports the lost precondition.
+      await expect(staleHeal).rejects.toThrow(`Pod record ${first.id} disappeared`);
       expect(await onlyRow(repo)).toMatchObject({
         id: first.id,
         state: "error",

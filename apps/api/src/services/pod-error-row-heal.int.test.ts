@@ -1,8 +1,9 @@
 /**
  * An agent_pods row stuck in `error` while its real pod is back to running
- * (externally restored, restarted): picking must not throw fatally on the
- * stale row, it heals the row back to ready and uses the pod. A row whose
- * real pod is not running keeps today's behaviour (recover / delete path).
+ * (externally restored, restarted): only a named StatefulSet repo pod is
+ * healed back to ready and used. Bare pods and other pools keep their own
+ * recovery/teardown lifecycle — a status read must never revive a pod whose
+ * row has since moved on (sweep, retirement, deletion).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, ne } from "drizzle-orm";
@@ -124,7 +125,7 @@ async function ensuredErrorRow(
   return errorRow(poolKey, { workloadEnsured: true, ...over });
 }
 
-function creator(poolKey: string) {
+function creator(poolKey: string, pool: podPool.PodPool = "repo") {
   const created: number[] = [];
   return {
     created,
@@ -132,7 +133,7 @@ function creator(poolKey: string) {
       created.push(instanceIndex);
       const row = await podPool.insertPod({
         isolationKey: "test-boundary",
-        pool: "repo",
+        pool,
         poolKey,
         instanceIndex,
       });
@@ -208,27 +209,52 @@ describe("an error row whose real pod is running", () => {
   });
 });
 
-describe("non-repo pools", () => {
+describe("non-repo pools keep their own lifecycle", () => {
   it.each(["standalone", "persistent-agent"] as const)(
-    "pickPod heals a running pod's error row in the %s pool too",
+    "does not heal a running error row in the %s pool",
     async (pool) => {
       const k = nextKey();
-      const row = await ensuredErrorRow(k, { pool });
+      const row = await errorRow(k, {
+        pool,
+        managedBy: pool === "persistent-agent" ? "job" : "bare-pod",
+        statefulSetName: null,
+        jobName: pool === "persistent-agent" ? `job-${k}` : null,
+      });
+      const c = creator(k, pool);
 
       const picked = await podPool.pickPod(pool, k, {
         isolationKey: "test-boundary",
         maxAgentsPerPod: 2,
         maxPodInstances: 1,
-        create: async () => {
-          throw new Error("a running pod must be healed instead of creating one");
-        },
+        create: c.create,
       });
 
-      expect(picked.id).toBe(row.id);
+      expect(picked.id).not.toBe(row.id);
       expect(picked.state).toBe("ready");
+      expect(await podPool.getPod(row.id)).toBeNull();
+      expect(c.created).toEqual([0]);
+    },
+  );
+
+  it.each(["standalone", "persistent-agent"] as const)(
+    "does not heal a StatefulSet-shaped error row in the %s pool either",
+    async (pool) => {
+      const k = nextKey();
+      const row = await ensuredErrorRow(k, { pool });
+
+      await expect(
+        podPool.pickPod(pool, k, {
+          isolationKey: "test-boundary",
+          maxAgentsPerPod: 2,
+          maxPodInstances: 1,
+          create: async () => {
+            throw new Error("non-repo pools must not heal statefulset-shaped rows");
+          },
+        }),
+      ).rejects.toThrow("Pod needs recovery; its persistent workspace is retained");
       expect(await podPool.getPod(row.id)).toMatchObject({
-        state: "ready",
-        errorMessage: null,
+        state: "error",
+        errorMessage: row.errorMessage,
       });
     },
   );

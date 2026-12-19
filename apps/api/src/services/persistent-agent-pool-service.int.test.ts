@@ -43,7 +43,7 @@ beforeEach(() => {
 });
 
 describe("persistent agent recovery is wired through the pod pool", () => {
-  it("heals a running error row instead of deleting and recreating the pod", async () => {
+  it("recreates the pod when the error row's bare pod is still listed", async () => {
     const [agent] = await db
       .insert(persistentAgents)
       .values({
@@ -76,18 +76,25 @@ describe("persistent agent recovery is wired through the pod pool", () => {
 
     const handle = await acquirePodForAgent(agent.id);
 
-    expect(handle).toMatchObject({
-      id: row.id,
-      podName: "pa-pod-running",
-      state: "ready",
-    });
-    expect(runtime.create).not.toHaveBeenCalled();
+    // Bare pods keep their own recovery/teardown lifecycle: the stale error
+    // row is not revived while its pod is still listed; a fresh pod replaces it.
+    expect(handle).toMatchObject({ state: "ready" });
+    expect(handle.id).not.toBe(row.id);
+    expect(handle.podName).toMatch(/^optio-pa-/);
+    expect(runtime.create).toHaveBeenCalledTimes(1);
     const rows = await db
       .select()
       .from(agentPods)
       .where(and(eq(agentPods.pool, "persistent-agent"), eq(agentPods.poolKey, agent.id)));
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ id: row.id, state: "ready", errorMessage: null });
+    expect(rows[0]).toMatchObject({
+      id: handle.id,
+      state: "ready",
+      errorMessage: null,
+      podName: handle.podName,
+    });
+    const stale = await db.select().from(agentPods).where(eq(agentPods.id, row.id));
+    expect(stale).toHaveLength(0);
   });
 
   it("creates a pod through pickPod and returns a complete handle", async () => {
