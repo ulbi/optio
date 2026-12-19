@@ -28,7 +28,7 @@ async function retryColumns(sql: postgres.Sql) {
   }>;
 }
 
-describe("1797219300_provisioning_retry", () => {
+describe("1797219301_provisioning_retry", () => {
   it("adds provisioning retry columns with count default 0, leaving existing rows untouched", async () => {
     const db = await stageDatabase(BEFORE);
     try {

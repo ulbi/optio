@@ -605,9 +605,10 @@ export class GitHubPlatform implements GitPlatform {
         ...(c.side ? { side: c.side } : {}),
       }));
     }
-    const timeoutMs = Number(process.env.OPTIO_PR_REVIEW_SUBMIT_TIMEOUT_MS) > 0
-      ? Number(process.env.OPTIO_PR_REVIEW_SUBMIT_TIMEOUT_MS)
-      : 30000;
+    const timeoutMs =
+      Number(process.env.OPTIO_PR_REVIEW_SUBMIT_TIMEOUT_MS) > 0
+        ? Number(process.env.OPTIO_PR_REVIEW_SUBMIT_TIMEOUT_MS)
+        : 30000;
     const data = await this.fetchJson<any>(this.url(ri, `/pulls/${prNumber}/reviews`), {
       method: "POST",
       headers: this.headers(true),

@@ -84,8 +84,7 @@ export async function transitionPrReview(
   if (opts?.expectedStates && !opts.expectedStates.includes(fromState)) return null;
   if (fromState === to) return current;
 
-  const pendingClaim =
-    fromState === PrReviewState.SUBMITTED && current.submitClaimToken != null;
+  const pendingClaim = fromState === PrReviewState.SUBMITTED && current.submitClaimToken != null;
   const claimClear = pendingClaim
     ? {
         submittedAt: null,
@@ -1127,7 +1126,8 @@ function isAmbiguousSubmitError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === "TimeoutError" || err.name === "AbortError") return true;
   const status = (err as { status?: unknown }).status;
-  if (typeof status === "number" && (status >= 500 || status === 408 || status === 429)) return true;
+  if (typeof status === "number" && (status >= 500 || status === 408 || status === 429))
+    return true;
   const code = (err as { code?: unknown }).code;
   if (
     typeof code === "string" &&
@@ -1203,13 +1203,12 @@ async function finalizeSubmitClaim(
     .returning();
   if (updated) return updated;
   const [current] = await db.select().from(prReviews).where(eq(prReviews.id, id));
-  return current ?? { ...claim.review, autoSubmitted: markAutoSubmitted || claim.review.autoSubmitted };
+  return (
+    current ?? { ...claim.review, autoSubmitted: markAutoSubmitted || claim.review.autoSubmitted }
+  );
 }
 
-async function releaseReviewSubmissionClaim(
-  id: string,
-  claim: SubmitClaim,
-): Promise<void> {
+async function releaseReviewSubmissionClaim(id: string, claim: SubmitClaim): Promise<void> {
   const tryRelease = async (targetState: PrReviewState) => {
     return db.transaction(async (tx) => {
       const [released] = await tx
@@ -1340,7 +1339,9 @@ export async function submitReview(
     } catch (releaseErr) {
       const original = err instanceof Error ? err.message : String(err);
       const release = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
-      const combined = new Error(`${original}; failed to release review submission claim: ${release}`);
+      const combined = new Error(
+        `${original}; failed to release review submission claim: ${release}`,
+      );
       (combined as { cause?: unknown }).cause = releaseErr;
       throw combined;
     }

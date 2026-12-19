@@ -3017,14 +3017,27 @@ data class LocalChangedEvent(
 
 // region mcp.ts
 
+@Serializable(with = McpServerTransport.Companion::class)
+enum class McpServerTransport(override val raw: String) : RawEnum {
+    STDIO("stdio"),
+    HTTP("http"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<McpServerTransport>("dev.optio.core.model.McpServerTransport", entries, UNKNOWN)
+}
+
 @Serializable
 data class McpServerConfig(
     val id: String,
     val name: String,
-    val command: String,
+    val command: String? = null,
     val args: List<String>,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     /** "global" or repo URL */
     val scope: String,
     val repoUrl: String? = null,
@@ -3048,10 +3061,13 @@ data class CreateMcpServerInput(
     val name: String,
     /** `me` makes it the caller's private server; the organization's (default) need an admin. */
     val owner: ResourceOwner? = null,
-    val command: String,
+    val command: String? = null,
     val args: List<String>? = null,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     val repoUrl: String? = null,
     val enabled: Boolean? = null,
 )
@@ -3063,6 +3079,9 @@ data class UpdateMcpServerInput(
     val args: List<String>? = null,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     val enabled: Boolean? = null,
 )
 
@@ -3814,6 +3833,8 @@ data class PrReviewFileComment(
     val side: String? = null,
     val body: String,
 )
+
+typealias RelaunchDecision = JsonElement
 
 // endregion
 

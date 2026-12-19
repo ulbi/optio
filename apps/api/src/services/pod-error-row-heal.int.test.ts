@@ -573,7 +573,6 @@ describe("healing is recorded", () => {
   });
 });
 
-
 describe("a status read that spans a change to the pod row", () => {
   it("does not overwrite a provisioning state written by the health sweep while status was paused", async () => {
     const k = nextKey();

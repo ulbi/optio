@@ -291,7 +291,8 @@ function decideSubmitted(snapshot: WorldSnapshot): PrReviewAction {
   const status = snapshot.run.status;
   if (
     status.submitClaimToken &&
-    (!status.submitClaimExpiresAt || status.submitClaimExpiresAt.getTime() <= snapshot.now.getTime())
+    (!status.submitClaimExpiresAt ||
+      status.submitClaimExpiresAt.getTime() <= snapshot.now.getTime())
   ) {
     return {
       kind: "transition",

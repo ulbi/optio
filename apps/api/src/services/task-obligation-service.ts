@@ -123,14 +123,14 @@ export async function bumpObligationCounter(
   const { key, column } = COUNTER_COLUMNS[counter];
   await exec
     .update(workRuns)
-    .set({ [key]: sql`COALESCE(${column as never}, 0) + ${amount}` } as never)
+    .set({ [key]: sql`COALESCE(${column as never}, 0) + ${amount}` })
     .where(eq(workRuns.id, taskId));
 }
 
 export async function recordToolCall(
   exec: ObligationExecutor,
   taskId: string,
-  toolName: string | undefined,
+  _toolName: string | undefined,
 ) {
   await bumpObligationCounter(exec, taskId, "tool_calls", 1);
 }

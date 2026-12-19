@@ -6295,13 +6295,30 @@ public struct LocalChangedEvent: Codable, Hashable, Sendable {
 
 // MARK: - mcp.ts
 
+public enum McpServerTransport: String, Codable, Hashable, Sendable, CaseIterable {
+    case stdio = "stdio"
+    case http = "http"
+    /// Fallback for raw values this client does not know about yet.
+    case unknown = "__unknown__"
+
+    public static let allCases: [McpServerTransport] = [.stdio, .http]
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = McpServerTransport(rawValue: raw) ?? .unknown
+    }
+}
+
 public struct McpServerConfig: Codable, Hashable, Sendable {
     public let id: String
     public let name: String
-    public let command: String
+    public let command: String?
     public let args: [String]
     public let env: [String: String]?
     public let installCommand: String?
+    public let transport: McpServerTransport?
+    public let url: String?
+    public let headers: [String: String]?
     /// "global" or repo URL
     public let scope: String
     public let repoUrl: String?
@@ -6324,6 +6341,9 @@ public struct McpServerConfig: Codable, Hashable, Sendable {
         case args = "args"
         case env = "env"
         case installCommand = "installCommand"
+        case transport = "transport"
+        case url = "url"
+        case headers = "headers"
         case scope = "scope"
         case repoUrl = "repoUrl"
         case workspaceId = "workspaceId"
@@ -6338,10 +6358,13 @@ public struct McpServerConfig: Codable, Hashable, Sendable {
     public init(
         id: String,
         name: String,
-        command: String,
+        command: String? = nil,
         args: [String],
         env: [String: String]? = nil,
         installCommand: String? = nil,
+        transport: McpServerTransport? = nil,
+        url: String? = nil,
+        headers: [String: String]? = nil,
         scope: String,
         repoUrl: String? = nil,
         workspaceId: String? = nil,
@@ -6358,6 +6381,9 @@ public struct McpServerConfig: Codable, Hashable, Sendable {
         self.args = args
         self.env = env
         self.installCommand = installCommand
+        self.transport = transport
+        self.url = url
+        self.headers = headers
         self.scope = scope
         self.repoUrl = repoUrl
         self.workspaceId = workspaceId
@@ -6374,10 +6400,13 @@ public struct CreateMcpServerInput: Codable, Hashable, Sendable {
     public let name: String
     /// `me` makes it the caller's private server; the organization's (default) need an admin.
     public let owner: ResourceOwner?
-    public let command: String
+    public let command: String?
     public let args: [String]?
     public let env: [String: String]?
     public let installCommand: String?
+    public let transport: McpServerTransport?
+    public let url: String?
+    public let headers: [String: String]?
     public let repoUrl: String?
     public let enabled: Bool?
 
@@ -6388,6 +6417,9 @@ public struct CreateMcpServerInput: Codable, Hashable, Sendable {
         case args = "args"
         case env = "env"
         case installCommand = "installCommand"
+        case transport = "transport"
+        case url = "url"
+        case headers = "headers"
         case repoUrl = "repoUrl"
         case enabled = "enabled"
     }
@@ -6395,10 +6427,13 @@ public struct CreateMcpServerInput: Codable, Hashable, Sendable {
     public init(
         name: String,
         owner: ResourceOwner? = nil,
-        command: String,
+        command: String? = nil,
         args: [String]? = nil,
         env: [String: String]? = nil,
         installCommand: String? = nil,
+        transport: McpServerTransport? = nil,
+        url: String? = nil,
+        headers: [String: String]? = nil,
         repoUrl: String? = nil,
         enabled: Bool? = nil
     ) {
@@ -6408,6 +6443,9 @@ public struct CreateMcpServerInput: Codable, Hashable, Sendable {
         self.args = args
         self.env = env
         self.installCommand = installCommand
+        self.transport = transport
+        self.url = url
+        self.headers = headers
         self.repoUrl = repoUrl
         self.enabled = enabled
     }
@@ -6419,6 +6457,9 @@ public struct UpdateMcpServerInput: Codable, Hashable, Sendable {
     public let args: [String]?
     public let env: [String: String]?
     public let installCommand: String?
+    public let transport: McpServerTransport?
+    public let url: String?
+    public let headers: [String: String]?
     public let enabled: Bool?
 
     private enum CodingKeys: String, CodingKey {
@@ -6427,6 +6468,9 @@ public struct UpdateMcpServerInput: Codable, Hashable, Sendable {
         case args = "args"
         case env = "env"
         case installCommand = "installCommand"
+        case transport = "transport"
+        case url = "url"
+        case headers = "headers"
         case enabled = "enabled"
     }
 
@@ -6436,6 +6480,9 @@ public struct UpdateMcpServerInput: Codable, Hashable, Sendable {
         args: [String]? = nil,
         env: [String: String]? = nil,
         installCommand: String? = nil,
+        transport: McpServerTransport? = nil,
+        url: String? = nil,
+        headers: [String: String]? = nil,
         enabled: Bool? = nil
     ) {
         self.name = name
@@ -6443,6 +6490,9 @@ public struct UpdateMcpServerInput: Codable, Hashable, Sendable {
         self.args = args
         self.env = env
         self.installCommand = installCommand
+        self.transport = transport
+        self.url = url
+        self.headers = headers
         self.enabled = enabled
     }
 }
@@ -8149,6 +8199,8 @@ public struct PrReviewFileComment: Codable, Hashable, Sendable {
         self.body = body
     }
 }
+
+public typealias RelaunchDecision = AnyCodable
 
 // MARK: - push.ts
 

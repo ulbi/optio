@@ -172,7 +172,7 @@ async function exportServer(row: McpServerConfig): Promise<McpServerManifest> {
       headers: envOf(row.headers) ?? undefined,
       repo: row.repoUrl ?? undefined,
       enabled: row.enabled ? undefined : false,
-    }) as McpServerManifest["spec"],
+    }),
   };
 }
 

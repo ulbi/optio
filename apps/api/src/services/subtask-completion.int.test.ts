@@ -39,10 +39,7 @@ describe("subtask completion closes its obligation", () => {
 
     const before = (await snapshot(parent.id)).current;
 
-    await db
-      .update(workRuns)
-      .set({ state: "completed" as never })
-      .where(eq(workRuns.id, subtask.id));
+    await db.update(workRuns).set({ state: "completed" }).where(eq(workRuns.id, subtask.id));
     await onSubtaskComplete(subtask.id);
 
     const after = await snapshot(parent.id);

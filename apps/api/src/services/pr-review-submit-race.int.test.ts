@@ -381,7 +381,9 @@ describe("submitReview race — two concurrent submits, one GitHub call", () => 
       .update(prReviews)
       .set({ origin: "manual", updatedAt: new Date() })
       .where(eq(prReviews.id, review.id));
-    platformSubmit.mockResolvedValueOnce({ url: "https://github.com/o/r/pull/14#review-manual-origin" });
+    platformSubmit.mockResolvedValueOnce({
+      url: "https://github.com/o/r/pull/14#review-manual-origin",
+    });
     const { submitReview } = await import("./pr-review-service.js");
 
     const result = await submitReview(review.id, undefined, { autoSubmit: true });
@@ -506,7 +508,10 @@ describe("submitReview race — two concurrent submits, one GitHub call", () => 
       snapshotPlatform(repoUrl, review.headSha),
     );
     platformSubmit.mockImplementationOnce(
-      () => new Promise<{ url: string }>((_res, rej) => setTimeout(() => rej(new Error("mock guard")), 800)),
+      () =>
+        new Promise<{ url: string }>((_res, rej) =>
+          setTimeout(() => rej(new Error("mock guard")), 800),
+        ),
     );
     const { submitReview } = await import("./pr-review-service.js");
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type postgres from "postgres";
 import { stageDatabase } from "../test-utils/integration/staged-migration.js";
 
-const BEFORE = "1797219300_provisioning_retry";
+const BEFORE = "1797219301_provisioning_retry";
 
 function pgErrorCode(err: unknown): string | undefined {
   for (let e = err as { code?: string; cause?: unknown } | undefined; e;) {

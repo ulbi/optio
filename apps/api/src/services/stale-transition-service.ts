@@ -1,7 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { taskObligations, workRuns } from "../db/schema.js";
-import { TaskState, InvalidTransitionError } from "@optio/shared";
+import { type TaskState, InvalidTransitionError } from "@optio/shared";
 import * as taskService from "./task-service.js";
 import { StateRaceError } from "./task-service.js";
 import { decideStale, readBaseline, type CounterBaseline } from "./task-obligation-service.js";
@@ -47,7 +47,7 @@ export async function tryStaleTransition(
   beforeTransition?: (taskId: string) => Promise<void>,
 ): Promise<boolean> {
   const first = await db.transaction(async (tx) => {
-    const fresh = await readFresh(tx as never, taskId, false);
+    const fresh = await readFresh(tx, taskId, false);
     return fresh;
   });
   if (!first || !decideStale(baseline, first)) return false;
@@ -55,11 +55,11 @@ export async function tryStaleTransition(
   await beforeTransition?.(taskId);
 
   const written = await db.transaction(async (tx) => {
-    const locked = await readFresh(tx as never, taskId, true);
+    const locked = await readFresh(tx, taskId, true);
     if (!locked || !decideStale(baseline, locked)) return null;
     try {
       return await taskService.writeTransition(
-        tx as never,
+        tx,
         taskId,
         toState,
         "stale_recovery_required",
