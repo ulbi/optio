@@ -619,9 +619,11 @@ describe("the shared front end", { timeout: PROGRAM_TIMEOUT_MS }, () => {
     const child = block(kotlin, "SessionSubagent");
     expect(child).toContain('UNKNOWN_VALUE("unknown")');
     expect(child).toContain('UNKNOWN("__unknown__")');
+    // Includes the undiscriminated RelaunchDecision object union from the auto-review
+    // relaunch fields (emitted as JsonElement).
     expect(
       warnings.filter((warning) => warning !== settingsWarning && warning !== statusWarning),
-    ).toHaveLength(8);
+    ).toHaveLength(9);
     expect(kotlin).toContain("typealias AnySignInSettings = JsonElement");
     expect(block(kotlin, "SamlSettings")).toContain("val linkByEmail: Boolean? = null");
     expect(block(kotlin, "GiteaSettings")).toContain("val linkByEmail: Boolean? = null");
