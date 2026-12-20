@@ -26,6 +26,7 @@ import { enqueueWebhookEvent } from "../workers/webhook-worker.js";
 import type { WebhookEvent } from "./webhook-service.js";
 import { recordStateTransition } from "../telemetry/metrics.js";
 import { emitStateTransitionLog } from "../telemetry/logs.js";
+import { updatedAtMatches } from "../utils/pg-timestamp.js";
 
 /**
  * Thrown when a state transition fails because another worker changed the
@@ -406,6 +407,8 @@ export interface TransitionOptions {
   attemptToken?: string;
   /** Land only while the row still belongs to this attempt token. */
   requireAttemptToken?: string;
+  /** Land only while the row is still at this version (updatedAt CAS). */
+  expectedVersion?: Date;
 }
 
 export async function transitionTask(
@@ -423,6 +426,39 @@ export async function transitionTask(
   );
   await announceTransition(written);
   return written.updatedTask;
+}
+
+/**
+ * NEEDS_ATTENTION then QUEUED in one transaction, so a failed or interrupted
+ * second step cannot leave the task stuck between them. The announcements run
+ * only after commit, in transition order.
+ */
+export async function transitionTaskThroughNeedsAttention(
+  id: string,
+  attention: { trigger: string; message?: string },
+  queuedTrigger: string,
+  extraFields?: Record<string, unknown>,
+  expectedVersion?: Date,
+) {
+  const [first, second] = await db.transaction(async (tx) => {
+    const needsAttention = await writeTransition(
+      tx,
+      id,
+      TaskState.NEEDS_ATTENTION,
+      attention.trigger,
+      attention.message,
+      undefined,
+      {
+        extraFields,
+        expectedVersion,
+      },
+    );
+    const queued = await writeTransition(tx, id, TaskState.QUEUED, queuedTrigger);
+    return [needsAttention, queued] as const;
+  });
+  await announceTransition(first);
+  await announceTransition(second);
+  return second.updatedTask;
 }
 
 /**
@@ -581,6 +617,9 @@ export async function writeTransition(
             ? sql`(${tasks.provisioningRetryAfter} IS NULL OR ${tasks.provisioningRetryAfter} <= NOW())`
             : undefined,
           opts.requireAttemptToken ? eq(tasks.attemptToken, opts.requireAttemptToken) : undefined,
+          opts.expectedVersion
+            ? updatedAtMatches(tasks.updatedAt, opts.expectedVersion)
+            : undefined,
         ),
       )
       .returning();
@@ -975,6 +1014,7 @@ export async function forceRedoTask(id: string) {
             prChecksStatus: null,
             prReviewStatus: null,
             prReviewComments: null,
+            prReviewSeenId: null,
             resultSummary: null,
             costUsd: null,
             errorMessage: null,

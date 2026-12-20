@@ -204,9 +204,9 @@ async function applyRepoTransition(
   const id = snapshot.run.ref.id;
   const version = snapshot.run.status.updatedAt;
 
-  // Apply any supporting status fields first, CAS-gated on version. If the
-  // CAS fails, we bail before issuing the transition so we don't emit events
-  // based on stale decisions. Default to clearing backoff + intent on a
+  // Supporting status fields go in the same UPDATE as the state change, under
+  // the snapshot's version, so a stale decision writes nothing and the event
+  // row commits with the transition. Default to clearing backoff + intent on a
   // transition; the decision function can override by setting
   // reconcileBackoffUntil in its statusPatch.
   const clearsReviewEpisode =
@@ -222,15 +222,14 @@ async function applyRepoTransition(
   if (action.clearControlIntent) {
     patch.controlIntent = null;
   }
-  const casResult = await casUpdate("tasks", id, version, patch);
-  if (casResult === "stale") {
-    return { status: "stale", reason: "cas_failed_pre_transition" };
-  }
 
   // Delegate the state transition to the existing service so all downstream
   // fan-out (events, webhooks, Slack, issue close, dependency cascade) runs.
   try {
-    await taskService.transitionTask(id, action.to, action.trigger, action.reason);
+    await taskService.transitionTask(id, action.to, action.trigger, action.reason, undefined, {
+      extraFields: patch,
+      expectedVersion: version,
+    });
     await scheduleBackoffReconcile(snapshot.run.ref, patch.reconcileBackoffUntil);
     return { status: "applied", reason: `transition:${action.to}` };
   } catch (err) {
@@ -238,11 +237,7 @@ async function applyRepoTransition(
     // invalid transition, a run the retention emptied included
     // (RunPrunedError, services/pruned-run.ts, whose message is its reason).
     const msg = err instanceof Error ? err.message : String(err);
-    if (
-      msg.includes("StateRace") ||
-      msg.includes("Invalid state transition") ||
-      (err instanceof Error && err.name === "InvalidTransitionError")
-    ) {
+    if (isStaleTransitionError(err)) {
       return { status: "stale", reason: msg };
     }
     return { status: "error", reason: msg, error: err };
@@ -442,53 +437,53 @@ async function applyResumeAgent(
   // They take seconds to read: a task that moved on meanwhile (another pass
   // already resumed it) is stale, not resumed twice.
   const facts = await loadResumeFacts(snapshot, action.resumeReason);
-  // A CI or review resume records the status it acts on in that same check,
-  // so one failure or change request is resumed once: the resumed task is
-  // back in pr_opened as soon as its agent starts, the PR still failing or
-  // requesting changes until the agent pushes, and a row that still said
-  // "pending" or "none" would resume it again on every pass.
-  const consumed = CONSUMED_RESUME_PATCH[action.resumeReason] ?? null;
-  if (!(await versionStillMatches("tasks", taskId, status.updatedAt, consumed))) {
-    return { status: "stale", reason: "cas_failed_resume" };
-  }
+  // A CI resume records the failure it acts on, and a review resume its
+  // change request (action.statusPatch), atomically with the transition that
+  // leaves the current state, under the snapshot's version, so one failure or
+  // change request is resumed once: the resumed task is back in pr_opened as
+  // soon as its agent starts, the PR still failing or requesting changes until
+  // the agent pushes, and a row that still said "pending" or "none" would
+  // resume it again on every pass. A failed transition writes nothing.
+  const consumed = action.resumeReason === "ci_failure" ? CI_FAILING : null;
+  const patch: Record<string, unknown> = { ...(consumed ?? {}), ...(action.statusPatch ?? {}) };
+  const extraFields = Object.keys(patch).length > 0 ? patch : undefined;
   const { prompt, trigger, jobSuffix, freshSession } = buildResumeContext(action.resumeReason, {
     prLabel,
-    reviewComments: status.prReviewComments ?? "",
+    reviewComments: snapshot.pr
+      ? (snapshot.pr.latestReviewComments ?? "")
+      : (status.prReviewComments ?? ""),
     ...facts,
   });
 
   // Two-step transition matches the existing pr-watcher behavior so the UI
   // briefly sees NEEDS_ATTENTION (signaling the auto-resume) before QUEUED.
+  // Both steps commit together so a failed queue step cannot eat the resume.
   let queuedTask: Awaited<ReturnType<typeof taskService.transitionTask>>;
   try {
     if (status.state !== TaskState.NEEDS_ATTENTION) {
-      await taskService.transitionTask(
+      queuedTask = await taskService.transitionTaskThroughNeedsAttention(
         taskId,
-        TaskState.NEEDS_ATTENTION,
-        trigger,
-        prompt.slice(0, 200),
+        { trigger, message: prompt.slice(0, 200) },
+        `auto_resume_${jobSuffix}`,
+        extraFields,
+        status.updatedAt,
+      );
+    } else {
+      queuedTask = await taskService.transitionTask(
+        taskId,
+        TaskState.QUEUED,
+        `auto_resume_${jobSuffix}`,
+        undefined,
+        undefined,
+        { extraFields, expectedVersion: status.updatedAt },
       );
     }
-    queuedTask = await taskService.transitionTask(
-      taskId,
-      TaskState.QUEUED,
-      `auto_resume_${jobSuffix}`,
-    );
     if (queuedTask?.updatedAt) {
       await resetReviewMarkerAtVersion(taskId, queuedTask.updatedAt);
     }
   } catch (err) {
-    // Nothing was resumed. If the row is still as this pass left it, the
-    // failure goes back to unseen so the next pass acts on it; if a
-    // transition did land (needs_attention), the row keeps saying why.
-    if (consumed) {
-      await versionStillMatches("tasks", taskId, status.updatedAt, {
-        prChecksStatus: status.prChecksStatus,
-        prReviewStatus: status.prReviewStatus,
-      }).catch(() => false);
-    }
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("Invalid state transition") || msg.includes("StateRace")) {
+    if (isStaleTransitionError(err)) {
       return { status: "stale", reason: msg };
     }
     return { status: "error", reason: msg, error: err };
@@ -507,6 +502,8 @@ async function applyResumeAgent(
   );
   return { status: "applied", reason: `resume:${action.resumeReason}` };
 }
+
+const CI_FAILING = { prChecksStatus: "failing" } as const;
 
 function reviewMarkerSql(done: boolean, headSha: string | null) {
   return sql`(COALESCE(${tasks.metadata}, '{}'::jsonb) - 'ciPassReviewLeaseUntil' - 'ciPassReviewClaimId') || jsonb_build_object('ciPassReviewed', ${done}::boolean, 'ciPassReviewedHead', ${headSha}::text)`;
@@ -736,7 +733,7 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
     return { status: "applied", reason: "auto_merged" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("Invalid state transition") || msg.includes("StateRace")) {
+    if (isStaleTransitionError(err)) {
       return { status: "stale", reason: msg };
     }
     return { status: "error", reason: msg, error: err };
@@ -970,16 +967,17 @@ async function applyRequeueRun(
   }
 }
 
-/** The run's row is still at the snapshot's version (a CAS that writes nothing). */
-const CONSUMED_RESUME_PATCH: Partial<
-  Record<
-    Extract<RepoAction, { kind: "resumeAgent" }>["resumeReason"],
-    { prChecksStatus?: string | null; prReviewStatus?: string | null }
-  >
-> = {
-  ci_failure: { prChecksStatus: "failing" },
-  review: { prReviewStatus: "changes_requested" },
-};
+/** A transition lost the race or was invalid against the row's current state. */
+function isStaleTransitionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("StateRace") ||
+    msg.includes("State race:") ||
+    msg.includes("Invalid state transition") ||
+    (err instanceof Error &&
+      (err.name === "StateRaceError" || err.name === "InvalidTransitionError"))
+  );
+}
 
 /**
  * Put the PR status this pass read on the task row, under the snapshot's

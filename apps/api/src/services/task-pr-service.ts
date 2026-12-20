@@ -503,6 +503,8 @@ export async function removeTaskPr(
         prState: next.state,
         prChecksStatus: null,
         prReviewStatus: null,
+        prReviewComments: null,
+        prReviewSeenId: null,
         updatedAt: new Date(),
       })
       .where(eq(tasks.id, task.id));
