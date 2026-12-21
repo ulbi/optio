@@ -273,6 +273,8 @@ export const RepoSettingsSchema = z
       .optional(),
     externalReviewWaitForCi: z.boolean().optional(),
     maxAutoResumes: z.number().int().min(1).max(100).nullable().optional(),
+    draftGatedReview: z.boolean().optional(),
+    maxAutoRereviews: z.number().int().min(1).max(100).nullable().optional(),
     slackChannel: z.string().nullable().optional(),
     slackNotifyOn: z
       .array(z.enum(["completed", "failed", "needs_attention", "pr_opened"]))

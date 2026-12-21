@@ -14,6 +14,7 @@ import { logAction } from "../optio-action-service.js";
 import { canSee, type Actor } from "../ownership.js";
 import { findPerson } from "../person-lookup.js";
 import * as taskService from "../task-service.js";
+import { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } from "../pr-draft-sync.js";
 import { planNewWork, workChangeError } from "../work-ownership.js";
 import { mentionsUser, parseMentionCommand, titleLine, type MentionCommand } from "./commands.js";
 import { gitlabProblem } from "./gitlab-api.js";
@@ -493,6 +494,15 @@ class Handler {
     const prompt = resumePrompt(this.context(), cmd.instruction, this.words);
     const kind: StartKind = "resume";
 
+    const draftTarget = {
+      repoUrl: task.repoUrl,
+      workspaceId: task.workspaceId,
+      prUrl: task.prUrl,
+      prNumber: task.prNumber,
+      taskId: task.id,
+      settings: task.settings,
+    };
+    await markPrDraftBeforeWork(draftTarget);
     try {
       await taskService.transitionTask(
         task.id,
@@ -502,6 +512,7 @@ class Handler {
         this.userId ?? undefined,
       );
     } catch (err) {
+      await restorePrReadyIfWorkNotPending(draftTarget);
       // Another comment (or the reconciler) moved it first: it is busy now.
       if (err instanceof InvalidTransitionError || err instanceof taskService.StateRaceError) {
         return this.refuse({ code: "busy", taskId: task.id });

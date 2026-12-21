@@ -133,6 +133,18 @@ describe("PATCH /api/repos/:id", () => {
     app = await buildTestApp();
   });
 
+  it("returns draftGatedReview and maxAutoRereviews on GET /api/repos/:id", async () => {
+    mockGetRepo.mockResolvedValue({
+      ...mockRepoData,
+      draftGatedReview: true,
+      maxAutoRereviews: 4,
+    });
+    const res = await app.inject({ method: "GET", url: "/api/repos/repo-1" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().repo.draftGatedReview).toBe(true);
+    expect(res.json().repo.maxAutoRereviews).toBe(4);
+  });
+
   it("refuses an agent OPTIO_RUNTIMES leaves out, as the default or the reviewer", async () => {
     vi.stubEnv("OPTIO_RUNTIMES", "claude-code,opencode");
     try {

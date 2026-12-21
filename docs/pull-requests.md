@@ -186,6 +186,106 @@ and copy link. Update, re-run and approve go through `POST
 /api/pr-inbox/actions` with your own git token where you have one, like
 merging.
 
+## Draft-gated review
+
+`draftGatedReview` is a per-repository switch (default `false`) that splits
+implementation and review across two Optio deployments. The implementation
+instance (A) owns tasks; the review instance (R) owns PR reviews. Each has its
+own database; GitHub is their only shared interface, and the PR's draft state is
+the only signal A sends to R. With the switch off, both instances behave as
+before. The round limits below apply regardless of the switch.
+
+### Implementation instance (A)
+
+- The agent opens the first PR only when implementation is complete, as a draft
+  (`DRAFT_UNTIL_READY`).
+- A sets `draft=false` when a task enters `pr_opened` after a run that ended
+  without error, and on `existing_pr_detected` without an agent run.
+- Before a task leaves `pr_opened` (changes requested, failed CI, merge
+  conflict) or resumes with an open PR in any other way (`controlTask`,
+  `sendPrToAgent`, message resume, Slack and bulk retry, `forceRedoTask`), A sets
+  `draft=true`. The flip happens before the state transition.
+- Work (commits and pushes) occurs only while no PR exists or the PR is a draft.
+  R never writes the draft state.
+- A failed draft flip prevents the transition: reconciler paths retry on the
+  next reconcile, API paths return the error to the caller. A failed ready flip
+  leaves the task in `pr_opened`, retries a bounded number of times and leaves
+  the PR a draft for a person to mark ready.
+- While `cautiousMode` is active (repository setting or task override), A never
+  sets `draft=false`.
+
+### Review instance (R)
+
+- R starts a review only for a PR with `draft=false`, and never while a run is
+  active (`queued`, `waiting_ci`, `reviewing`). Per PR at most one active review
+  run and one active `pr_reviews` row exist.
+- The check sits at the two launch chokepoints, `launchPrReview` and
+  `reReview`, covering every start path: sweep launches, reconciler decisions,
+  requeue and relaunch, the manual review route, the MCP controller and the
+  `pr_review` trigger. A blocked launch carries the reason code `draft_gate`; a
+  manual re-review of a draft PR returns 409.
+- Unknown or unreadable PR state fails closed: no review starts.
+- The submit gate re-reads `pr.draft` before an automatic verdict is posted
+  (`on_pr_post`). If the PR became a draft during the review, the verdict is not
+  posted and stays in R. A running review is not cancelled or paused by a draft
+  flip.
+
+### Round limits
+
+| Round                       | Instance | Setting                                                                                    | Default                                                                        |
+| --------------------------- | -------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Automatic fixes per task    | A        | `maxAutoResumes` (repository setting plus task override, never above the repository value) | Optio default 10; the OptioDev stack sets 3 in both `repo-defaults.yaml` files |
+| Automatic re-reviews per PR | R        | `maxAutoRereviews` (repository setting, integer 1–100, nullable)                           | 3; the OptioDev stack sets 3                                                   |
+
+- `maxAutoResumes` counts every automatic resume of a task: failed CI, merge
+  conflict and review changes requested. On reaching the limit, A moves the task
+  to `needs_attention` for a person.
+- `maxAutoRereviews` counts per PR since the last manual action: a manual
+  relaunch resets the counter, and infrastructure relaunches (`auto_relaunch*`)
+  count. On reaching the limit, R starts no further review and the review stays
+  `stale` or `ready` for a person. A launch blocked by the draft gate writes no
+  event and does not consume the limit.
+
+### Prerequisites per repository
+
+Required for a repository with `draftGatedReview: true`:
+
+- GitHub repositories only. On GitLab and CodeCommit the switch has no effect
+  and `DRAFT_UNTIL_READY` is not rendered.
+- R: `externalReviewMode: on_pr_post` is mandatory. With `on_pr_hold` the verdict
+  stays in R's database, A never sees `CHANGES_REQUESTED` on GitHub and never
+  starts follow-up work. `skipOptioAuthored` remains unchanged.
+- A: `reviewEnabled: false` and no auto-merge for those PRs; otherwise A reviews
+  or merges its own gated PRs.
+- CI must run on draft PRs, since neither instance otherwise observes the
+  current state.
+- `cautiousMode` takes precedence when both are set at repository or task
+  level: the PR stays a draft and no `draft=false` occurs. The UI warns on save
+  when both are set.
+- The switch is set for the same repository on both instances. One-sided
+  activation is invalid: A without R toggles without gating, R without A skips
+  drafts that never become `draft=false`.
+- Marking a PR ready for review asks GitHub for code-owner reviews again, so
+  each ready flip notifies code owners and human reviewers.
+
+### Accepted residual risks
+
+- Manual draft changes by people and agent outliers running `gh pr ready` are
+  not intercepted; the prompt instruction is a convention, not an enforced
+  mechanism.
+- TOCTOU: R can start from a slightly stale snapshot value (`draft=false`) while
+  A flips to draft. The window between snapshot and launch is small, and the
+  submit gate blocks the post.
+- A running review (`reviewing`) is not cancelled or paused on a draft flip; the
+  submit gate only prevents the post.
+- PR replacement by the agent (old PR closed, a new one opened) is not covered.
+- There is no liveness or acknowledgement mechanism between the instances. On a
+  reached limit or a failed instance, the existing states (`needs_attention` on
+  A, `stale` or `ready` on R) show the standstill.
+- Local runs are not covered; the stack uses none.
+- GitLab and CodeCommit have no draft support for this flow; their platform
+  implementations are no-ops and the switch has no effect there.
+
 ## Where the data comes from
 
 `GET /api/pr-inbox` (`apps/api/src/services/pr-inbox-service.ts`) reads each

@@ -7,9 +7,14 @@ import { db } from "../db/client.js";
 import { tasks } from "../db/schema.js";
 import { TaskState } from "@optio/shared";
 import * as taskService from "../services/task-service.js";
+import {
+  markPrDraftBeforeWork,
+  restorePrReadyIfWorkNotPending,
+} from "../services/pr-draft-sync.js";
 import { taskQueue } from "../workers/task-worker.js";
 import { requireRole } from "../plugins/auth.js";
 import { logAction } from "../services/optio-action-service.js";
+import { logger } from "../logger.js";
 
 const RetriedResponseSchema = z
   .object({
@@ -50,7 +55,15 @@ export async function bulkRoutes(rawApp: FastifyInstance) {
       const conditions = [eq(tasks.state, "failed")];
       if (workspaceId) conditions.push(eq(tasks.workspaceId, workspaceId));
       const failedTasks = await db
-        .select({ id: tasks.id, ownerUserId: tasks.ownerUserId })
+        .select({
+          id: tasks.id,
+          ownerUserId: tasks.ownerUserId,
+          workspaceId: tasks.workspaceId,
+          repoUrl: tasks.repoUrl,
+          prUrl: tasks.prUrl,
+          prNumber: tasks.prNumber,
+          settings: tasks.settings,
+        })
         .from(tasks)
         .where(and(...conditions));
 
@@ -59,19 +72,38 @@ export async function bulkRoutes(rawApp: FastifyInstance) {
       );
       let retried = 0;
       for (const task of permitted) {
+        const draftTarget = {
+          repoUrl: task.repoUrl,
+          workspaceId: task.workspaceId,
+          prUrl: task.prUrl,
+          prNumber: task.prNumber,
+          taskId: task.id,
+          settings: task.settings,
+        };
+        let drafted = false;
         try {
+          await markPrDraftBeforeWork(draftTarget);
+          drafted = true;
           await taskService.transitionTask(task.id, TaskState.QUEUED, "bulk_retry");
           await taskQueue.add(
             "process-task",
-            { taskId: task.id },
+            { taskId: task.id, restartFromBranch: !!task.prUrl },
             {
               jobId: `${task.id}-retry-${Date.now()}`,
               attempts: 1,
             },
           );
           retried++;
-        } catch {
-          // Skip tasks that can't transition
+        } catch (err) {
+          if (drafted) await restorePrReadyIfWorkNotPending(draftTarget);
+          logger.warn(
+            {
+              taskId: task.id,
+              prUrl: task.prUrl ?? null,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            "Bulk retry skipped task",
+          );
         }
       }
       logAction({

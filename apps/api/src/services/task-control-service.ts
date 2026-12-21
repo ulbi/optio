@@ -1,9 +1,10 @@
 /** Shared by the HTTP controls and MCP; authorization belongs to the caller. */
-import { TaskState } from "@optio/shared";
+import { TaskState, canTransition } from "@optio/shared";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { tasks } from "../db/schema.js";
 import { RunPrunedError, isPromptPruned } from "./pruned-run.js";
+import { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } from "./pr-draft-sync.js";
 import * as taskService from "./task-service.js";
 import { taskQueue } from "../workers/task-worker.js";
 
@@ -42,45 +43,66 @@ export async function controlTask(
     throw new TaskControlError(`Cannot force-restart task in ${task.state} state`);
   if (action === "run-now" && task.state !== "queued")
     throw new TaskControlError("Task is not in queued state");
-  if (action === "redo" || action === "run-now") {
-    const pending = await taskQueue.getJobs(["waiting", "delayed", "prioritized"]);
-    for (const job of pending) if (job.data?.taskId === id) await job.remove().catch(() => {});
+  if (action === "retry" && !canTransition(task.state as TaskState, TaskState.QUEUED))
+    throw new TaskControlError(`Cannot retry task in ${task.state} state`);
+  const draftTarget =
+    action === "retry" || action === "resume" || action === "restart"
+      ? {
+          repoUrl: task.repoUrl,
+          workspaceId: task.workspaceId,
+          prUrl: task.prUrl,
+          prNumber: task.prNumber,
+          taskId: task.id,
+          settings: task.settings,
+        }
+      : null;
+  if (draftTarget) {
+    await markPrDraftBeforeWork(draftTarget);
   }
-  let updated;
-  let data: Parameters<typeof taskQueue.add>[1] = { taskId: id };
-  if (action === "redo") updated = await taskService.forceRedoTask(id);
-  else if (action === "run-now") {
-    await db
-      .update(tasks)
-      .set({ ignoreOffPeak: true, updatedAt: new Date() })
-      .where(eq(tasks.id, id));
-  } else if (action === "retry") {
-    updated = await taskService.transitionTask(
-      id,
-      TaskState.QUEUED,
-      "user_retry",
-      undefined,
-      opts.userId,
-    );
-    if (task.prUrl) data = { ...data, restartFromBranch: true };
-    else if (task.lastPodId) data = { ...data, reuseWorktree: true };
-  } else if (action === "resume") {
-    await taskService.transitionTask(id, TaskState.QUEUED, "user_resume", opts.prompt);
-    data = {
-      ...data,
-      resumeSessionId: task.sessionId,
-      resumePrompt: opts.prompt ?? "Continue working on this task.",
-    };
-  } else {
-    const prompt = opts.prompt ?? buildRestartPrompt(task);
-    await taskService.transitionTask(id, TaskState.QUEUED, "force_restart", prompt.slice(0, 200));
-    data = { ...data, resumePrompt: prompt, restartFromBranch: !!task.prUrl };
+  try {
+    if (action === "redo" || action === "run-now") {
+      const pending = await taskQueue.getJobs(["waiting", "delayed", "prioritized"]);
+      for (const job of pending) if (job.data?.taskId === id) await job.remove().catch(() => {});
+    }
+    let updated;
+    let data: Parameters<typeof taskQueue.add>[1] = { taskId: id };
+    if (action === "redo") updated = await taskService.forceRedoTask(id);
+    else if (action === "run-now") {
+      await db
+        .update(tasks)
+        .set({ ignoreOffPeak: true, updatedAt: new Date() })
+        .where(eq(tasks.id, id));
+    } else if (action === "retry") {
+      updated = await taskService.transitionTask(
+        id,
+        TaskState.QUEUED,
+        "user_retry",
+        undefined,
+        opts.userId,
+      );
+      if (task.prUrl) data = { ...data, restartFromBranch: true };
+      else if (task.lastPodId) data = { ...data, reuseWorktree: true };
+    } else if (action === "resume") {
+      await taskService.transitionTask(id, TaskState.QUEUED, "user_resume", opts.prompt);
+      data = {
+        ...data,
+        resumeSessionId: task.sessionId,
+        resumePrompt: opts.prompt ?? "Continue working on this task.",
+      };
+    } else {
+      const prompt = opts.prompt ?? buildRestartPrompt(task);
+      await taskService.transitionTask(id, TaskState.QUEUED, "force_restart", prompt.slice(0, 200));
+      data = { ...data, resumePrompt: prompt, restartFromBranch: !!task.prUrl };
+    }
+    await taskQueue.add("process-task", data, {
+      jobId: `${id}-${action === "run-now" ? "runnow" : action}-${Date.now()}`,
+      ...(action === "run-now" ? { priority: task.priority ?? 100 } : { attempts: 1 }),
+    });
+    return updated ?? taskService.getTask(id);
+  } catch (err) {
+    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, id);
+    throw err;
   }
-  await taskQueue.add("process-task", data, {
-    jobId: `${id}-${action === "run-now" ? "runnow" : action}-${Date.now()}`,
-    ...(action === "run-now" ? { priority: task.priority ?? 100 } : { attempts: 1 }),
-  });
-  return updated ?? taskService.getTask(id);
 }
 
 function buildRestartPrompt(task: {

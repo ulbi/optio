@@ -59,6 +59,40 @@ describe("PR follow-through in the repo snapshot", () => {
     expect(s.autoMerge).toBe(true);
     expect(s.cautiousMode).toBe(true);
   });
+
+  it("loads draftGatedReview and maxAutoRereviews from the repo", async () => {
+    const repo = await insertRepo({ draftGatedReview: true, maxAutoRereviews: 7 });
+    const task = await insertTask({ repoUrl: repo.repoUrl });
+    const s = await settingsFor(task.id);
+    expect(s.draftGatedReview).toBe(true);
+    expect(s.maxAutoRereviews).toBe(7);
+  });
+
+  it("defaults draftGatedReview to false and maxAutoRereviews to 3 on an empty config", async () => {
+    const repo = await insertRepo();
+    const task = await insertTask({ repoUrl: repo.repoUrl });
+    const s = await settingsFor(task.id);
+    expect(s.draftGatedReview).toBe(false);
+    expect(s.maxAutoRereviews).toBe(3);
+  });
+
+  it("falls back to the defaults when the repo registration is ambiguous", async () => {
+    const url = `https://github.com/it-org/ambiguous-${Date.now()}-${Math.random()}`;
+    await insertRepo({
+      repoUrl: url,
+      fullName: "it-org/ambiguous",
+      workspaceId: "00000000-0000-4000-8000-00000000000a",
+    });
+    await insertRepo({
+      repoUrl: url,
+      fullName: "it-org/ambiguous",
+      workspaceId: "00000000-0000-4000-8000-00000000000b",
+    });
+    const task = await insertTask({ repoUrl: url });
+    const s = await settingsFor(task.id);
+    expect(s.draftGatedReview).toBe(false);
+    expect(s.maxAutoRereviews).toBe(3);
+  });
 });
 
 describe("a task's own settings over the repo's", () => {

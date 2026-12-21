@@ -59,6 +59,11 @@ vi.mock("../services/subtask-service.js", () => ({
   getPipelineProgress: (...args: unknown[]) => mockSubtaskGetPipelineProgress(...args),
 }));
 
+const mockMarkPrDraftBeforeWork = vi.fn().mockResolvedValue(undefined);
+vi.mock("../services/pr-draft-sync.js", () => ({
+  markPrDraftBeforeWork: (...args: unknown[]) => mockMarkPrDraftBeforeWork(...args),
+}));
+
 const mockQueueAdd = vi.fn().mockResolvedValue(undefined);
 const mockQueueGetJobs = vi.fn().mockResolvedValue([]);
 

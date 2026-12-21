@@ -13,6 +13,11 @@ vi.mock("../services/task-service.js", () => ({
   transitionTask: (...args: unknown[]) => mockTransitionTask(...args),
 }));
 
+const mockMarkPrDraftBeforeWork = vi.fn().mockResolvedValue(undefined);
+vi.mock("../services/pr-draft-sync.js", () => ({
+  markPrDraftBeforeWork: (...args: unknown[]) => mockMarkPrDraftBeforeWork(...args),
+}));
+
 const mockQueueAdd = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("../workers/task-worker.js", () => ({

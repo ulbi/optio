@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { TaskState, WorkflowRunState } from "@optio/shared";
+import { PrReviewState, TaskState, WorkflowRunState } from "@optio/shared";
 import type { Action, RepoAction, StandaloneAction, WorldSnapshot, Run } from "@optio/shared";
 
 // ─── Mocks ───
@@ -23,6 +23,42 @@ const mockPublishWorkflowRunEvent = vi.fn();
 const mockEnqueueWebhookEvent = vi.fn();
 const mockGetWorkflowRun = vi.fn();
 const mockGetWorkflow = vi.fn();
+const mockMarkPrDraftBeforeWork = vi.fn();
+const mockRestorePrReadyIfWorkNotPending = vi.fn();
+const mockEnqueueReviewRun = vi.fn();
+const mockSubmitReview = vi.fn();
+const mockTransitionPrReview = vi.fn();
+const mockMarkStale = vi.fn();
+const mockAssertDraftGateForReview = vi.fn();
+
+vi.mock("./pr-review-service.js", () => {
+  class ReviewGateError extends Error {
+    statusCode = 409;
+    constructor(
+      public reasonCode: string,
+      message: string,
+      public transient = false,
+    ) {
+      super(message);
+      this.name = "ReviewGateError";
+    }
+  }
+  return {
+    ReviewGateError,
+    enqueueReviewRun: (...a: unknown[]) => mockEnqueueReviewRun(...a),
+    submitReview: (...a: unknown[]) => mockSubmitReview(...a),
+    transitionPrReview: (...a: unknown[]) => mockTransitionPrReview(...a),
+    markStale: (...a: unknown[]) => mockMarkStale(...a),
+    assertDraftGateForReview: (...a: unknown[]) => mockAssertDraftGateForReview(...a),
+  };
+});
+
+vi.mock("./pr-draft-sync.js", () => ({
+  markPrDraftBeforeWork: (...a: unknown[]) => mockMarkPrDraftBeforeWork(...a),
+  markPrReadyAfterWork: vi.fn(),
+  markPrReadyAfterWorkWithRetry: vi.fn().mockResolvedValue(true),
+  restorePrReadyIfWorkNotPending: (...a: unknown[]) => mockRestorePrReadyIfWorkNotPending(...a),
+}));
 
 function chainable(returning: unknown) {
   const obj: Record<string, unknown> = {};
@@ -249,6 +285,67 @@ function standaloneSnapshot(overrides: Partial<WorldSnapshot> = {}): WorldSnapsh
   };
 }
 
+function prReviewSnapshot(): WorldSnapshot {
+  return {
+    now: NOW,
+    run: {
+      kind: "pr-review",
+      ref: { kind: "pr-review", id: "review-1" },
+      spec: {
+        prUrl: "https://github.com/acme/repo/pull/3",
+        prNumber: 3,
+        repoOwner: "acme",
+        repoName: "repo",
+        repoUrl: "https://github.com/acme/repo",
+        workspaceId: null,
+        origin: "auto",
+        userEngaged: false,
+        autoSubmitted: false,
+        headSha: "abc",
+        autoSubmitOnReady: true,
+        maxAutoRereviews: 3,
+      },
+      status: {
+        state: PrReviewState.QUEUED,
+        verdict: null,
+        summary: null,
+        fileComments: null,
+        submittedAt: null,
+        errorMessage: null,
+        controlIntent: null,
+        latestRunKind: null,
+        latestRunState: null,
+        recentAutoRereviewCount: 0,
+        reconcileBackoffUntil: null,
+        reconcileAttempts: 0,
+        updatedAt: BASE_VERSION,
+      },
+    },
+    pod: null,
+    pr: null,
+    dependencies: [],
+    blockingSubtasks: [],
+    capacity: { global: { running: 0, max: 5 } },
+    heartbeat: { lastActivityAt: null, isStale: false, silentForMs: 0 },
+    settings: {
+      stallThresholdMs: 300_000,
+      autoMerge: false,
+      cautiousMode: false,
+      autoResume: false,
+      reviewEnabled: false,
+      reviewTrigger: null,
+      offPeakOnly: false,
+      offPeakActive: false,
+      hasReviewSubtask: false,
+      maxAutoResumes: 10,
+      recentAutoResumeCount: 0,
+      draftGatedReview: true,
+      maxAutoRereviews: 3,
+    },
+    readErrors: [],
+  };
+}
+
 // ─── Tests ───
 
 describe("reconcile-executor", () => {
@@ -308,6 +405,197 @@ describe("reconcile-executor", () => {
   });
 
   describe("repo transition", () => {
+    it("marks the PR draft before a pr_opened → needs_attention transition", async () => {
+      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      mockTransitionTask.mockResolvedValue({ id: "task-1", state: "needs_attention" });
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+
+      const action: RepoAction = {
+        kind: "transition",
+        to: TaskState.NEEDS_ATTENTION,
+        trigger: "review_changes_requested",
+        reason: "changes requested",
+      };
+      const outcome = await executeAction(action, snap);
+      expect(outcome.status).toBe("applied");
+      expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledWith({
+        repoUrl: "https://github.com/acme/repo",
+        workspaceId: "ws-1",
+        prUrl: "https://github.com/acme/repo/pull/42",
+        prNumber: 42,
+        taskId: "task-1",
+        settings: { cautiousMode: false },
+      });
+      expect(mockMarkPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+        mockTransitionTask.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("marks the PR draft before a resume/retry transition to queued", async () => {
+      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      mockTransitionTask.mockResolvedValue({ id: "task-1", state: "queued" });
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.NEEDS_ATTENTION;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+      snap.settings.cautiousMode = true;
+
+      const action: RepoAction = {
+        kind: "transition",
+        to: TaskState.QUEUED,
+        trigger: "auto_resume_ci-fix",
+        reason: "resume",
+      };
+      const outcome = await executeAction(action, snap);
+      expect(outcome.status).toBe("applied");
+      expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "task-1",
+          prUrl: "https://github.com/acme/repo/pull/42",
+          settings: { cautiousMode: true },
+        }),
+      );
+      expect(mockMarkPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+        mockTransitionTask.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("does not toggle the draft state when a PR is completed", async () => {
+      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      mockTransitionTask.mockResolvedValue({ id: "task-1", state: "completed" });
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+
+      const action: RepoAction = {
+        kind: "transition",
+        to: TaskState.COMPLETED,
+        trigger: "pr_merged",
+        reason: "merged",
+      };
+      const outcome = await executeAction(action, snap);
+      expect(outcome.status).toBe("applied");
+      expect(mockMarkPrDraftBeforeWork).not.toHaveBeenCalled();
+    });
+
+    it("does not transition when the draft toggle fails", async () => {
+      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      mockMarkPrDraftBeforeWork.mockRejectedValueOnce(new Error("github down"));
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+
+      const action: RepoAction = {
+        kind: "transition",
+        to: TaskState.NEEDS_ATTENTION,
+        trigger: "review_changes_requested",
+        reason: "changes requested",
+      };
+      const outcome = await executeAction(action, snap);
+      expect(outcome.status).toBe("error");
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+    });
+
+    it("restores the PR to ready when the CAS goes stale after a successful draft flip", async () => {
+      mockDbUpdate.mockReturnValue(chainable([]));
+      mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
+      mockRestorePrReadyIfWorkNotPending.mockResolvedValueOnce(undefined);
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+
+      const outcome = await executeAction(
+        {
+          kind: "transition",
+          to: TaskState.NEEDS_ATTENTION,
+          trigger: "review_changes_requested",
+          reason: "changes requested",
+        },
+        snap,
+      );
+
+      expect(outcome.status).toBe("stale");
+      expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "task-1",
+          prUrl: "https://github.com/acme/repo/pull/42",
+        }),
+        "task-1",
+      );
+    });
+
+    it("restores the PR to ready when transitionTask loses a state race after the draft flip", async () => {
+      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
+      mockRestorePrReadyIfWorkNotPending.mockResolvedValueOnce(undefined);
+      mockTransitionTask.mockRejectedValueOnce(new Error("StateRaceError: queued -> running"));
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+
+      const outcome = await executeAction(
+        {
+          kind: "transition",
+          to: TaskState.NEEDS_ATTENTION,
+          trigger: "review_changes_requested",
+          reason: "changes requested",
+        },
+        snap,
+      );
+
+      expect(outcome.status).toBe("stale");
+      expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
+        expect.objectContaining({ taskId: "task-1" }),
+        "task-1",
+      );
+    });
+
+    it("persists a GitHub cooldown when the draft flip is rate limited before a transition", async () => {
+      const chain = chainable([{ id: "task-1" }]);
+      mockDbUpdate.mockReturnValue(chain);
+      mockMarkPrDraftBeforeWork.mockRejectedValueOnce(
+        new GitHubApiError(403, "You have exceeded a secondary rate limit", {
+          retryAfterMs: 120000,
+        }),
+      );
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+
+      const action: RepoAction = {
+        kind: "transition",
+        to: TaskState.NEEDS_ATTENTION,
+        trigger: "review_changes_requested",
+        reason: "changes requested",
+      };
+      const outcome = await executeAction(action, snap);
+
+      expect(outcome.status).toBe("applied");
+      expect(outcome.reason).toContain("github_cooldown");
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+      expect(chain.set).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reconcileBackoffUntil: expect.anything(),
+          errorMessage: expect.stringContaining("secondary rate limit"),
+        }),
+      );
+      const enqueueArgs = mockEnqueueReconcile.mock.calls.at(-1)?.[1] as { delayMs: number };
+      expect(enqueueArgs.delayMs).toBeGreaterThanOrEqual(120000);
+    });
+
     it("applies patch + transitionTask on success", async () => {
       const chain = chainable([{ id: "task-1" }]);
       mockDbUpdate.mockReturnValue(chain);
@@ -686,6 +974,44 @@ describe("reconcile-executor", () => {
       );
     });
 
+    it("restores the PR to ready when handing changes-requested to a person loses a state race", async () => {
+      mockGetPlatform.mockResolvedValue({
+        platform: {
+          type: "github",
+          mergePullRequest: mockMergePR,
+          getPullRequest: mockReadPR,
+          getReviews: mockReadReviews,
+          getCIChecks: mockReadChecks,
+        },
+        ri: { platform: "github", host: "github.com", owner: "acme", repo: "repo" },
+      });
+      mockReadReviews.mockResolvedValue([
+        { author: "alice", authorId: "1", state: "CHANGES_REQUESTED" },
+      ]);
+      mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
+      mockTransitionTask.mockRejectedValueOnce(new Error("state race"));
+      const snap = mergeSnapshot();
+      snap.settings.mergeConfirmationRequired = true;
+      snap.settings.autoMergeConfirmed = true;
+
+      const outcome = await executeAction(
+        { kind: "autoMergePr", reason: "auto_merge_ready" },
+        snap,
+      );
+
+      expect(outcome).toEqual({ status: "stale", reason: "state race" });
+      expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledWith(
+        expect.objectContaining({ taskId: "task-1" }),
+      );
+      expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "task-1",
+          prUrl: "https://github.com/acme/repo/pull/42",
+        }),
+        "task-1",
+      );
+    });
+
     it("returns error when merge throws", async () => {
       mockGetPlatform.mockResolvedValue({
         platform: {
@@ -964,6 +1290,25 @@ describe("reconcile-executor", () => {
         );
       });
 
+      it("restores the PR to ready when the transition loses a state race after the draft flip", async () => {
+        gitlab();
+        mockMergePR.mockRejectedValue(new GitLabNotReadyError("not_approved"));
+        mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
+        mockTransitionTask.mockRejectedValueOnce(new Error("state race"));
+        const outcome = await executeAction(
+          { kind: "autoMergePr", reason: "auto_merge_ready" },
+          gitlabSnapshot(0),
+        );
+        expect(outcome).toEqual({ status: "stale", reason: "state race" });
+        expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
+          expect.objectContaining({
+            taskId: "task-1",
+            prUrl: "https://gitlab.com/acme/repo/-/merge_requests/42",
+          }),
+          "task-1",
+        );
+      });
+
       it("after 20 waits, asks a person instead of spinning", async () => {
         gitlab();
         mockMergePR.mockRejectedValue(new GitLabNotReadyError("conflict"));
@@ -1028,6 +1373,118 @@ describe("reconcile-executor", () => {
         }),
         expect.any(Object),
       );
+    });
+
+    it("marks the PR draft before both applyResumeAgent branches", async () => {
+      for (const state of [TaskState.PR_OPENED, TaskState.NEEDS_ATTENTION]) {
+        vi.clearAllMocks();
+        mockTransitionTask.mockResolvedValue({ id: "task-1" });
+        mockMarkPrDraftBeforeWork.mockResolvedValue(undefined);
+        const snap = repoSnapshot();
+        if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+        snap.run.status.state = state;
+        snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+        snap.run.status.prNumber = 42;
+
+        const action: RepoAction = {
+          kind: "resumeAgent",
+          resumeReason: "ci_failure",
+          reason: "ci_failing_auto_resume",
+        };
+        const outcome = await executeAction(action, snap);
+        expect(outcome.status).toBe("applied");
+        expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledWith({
+          repoUrl: "https://github.com/acme/repo",
+          workspaceId: "ws-1",
+          prUrl: "https://github.com/acme/repo/pull/42",
+          prNumber: 42,
+          taskId: "task-1",
+          settings: { cautiousMode: false },
+        });
+        expect(mockMarkPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+          mockTransitionTask.mock.invocationCallOrder[0],
+        );
+      }
+    });
+
+    it("returns a GitHub cooldown without consuming the CI failure marker when the draft flip is rate limited", async () => {
+      const chain = chainable([{ id: "task-1" }]);
+      mockDbUpdate.mockReturnValue(chain);
+      mockMarkPrDraftBeforeWork.mockRejectedValueOnce(
+        new GitHubApiError(403, "You have exceeded a secondary rate limit", {
+          retryAfterMs: 120000,
+        }),
+      );
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+      snap.run.status.prChecksStatus = "pending";
+
+      const outcome = await executeAction(
+        {
+          kind: "resumeAgent",
+          resumeReason: "ci_failure",
+          reason: "ci_failing_auto_resume",
+        },
+        snap,
+      );
+
+      expect(outcome).toMatchObject({ status: "applied" });
+      expect(outcome.reason).toContain("github_cooldown");
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+      expect(mockTaskQueueAdd).not.toHaveBeenCalled();
+      expect(chain.set).not.toHaveBeenCalledWith(
+        expect.objectContaining({ prChecksStatus: "failing" }),
+      );
+    });
+
+    it("restores the PR to ready when applyResumeAgent loses a transition race after flipping draft", async () => {
+      const chain = chainable([{ id: "task-1" }]);
+      mockDbUpdate.mockReturnValue(chain);
+      mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
+      mockRestorePrReadyIfWorkNotPending.mockResolvedValueOnce(undefined);
+      mockTransitionTask.mockRejectedValueOnce(new Error("StateRaceError: pr_opened -> queued"));
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+      snap.run.status.prNumber = 42;
+
+      const outcome = await executeAction(
+        {
+          kind: "resumeAgent",
+          resumeReason: "review",
+          reason: "review_changes_requested_auto_resume",
+        },
+        snap,
+      );
+
+      expect(outcome.status).toBe("stale");
+      expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
+        expect.objectContaining({ taskId: "task-1" }),
+        "task-1",
+      );
+    });
+
+    it("does not transition or enqueue when the draft toggle fails in applyResumeAgent", async () => {
+      mockMarkPrDraftBeforeWork.mockRejectedValueOnce(new Error("github down"));
+      const snap = repoSnapshot();
+      if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+      snap.run.status.state = TaskState.PR_OPENED;
+      snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+
+      const action: RepoAction = {
+        kind: "resumeAgent",
+        resumeReason: "review",
+        reason: "review_changes_requested_auto_resume",
+      };
+      const outcome = await executeAction(action, snap);
+      expect(outcome.status).toBe("error");
+      expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledTimes(1);
+      expect(mockTransitionTask).not.toHaveBeenCalled();
+      expect(mockTaskQueueAdd).not.toHaveBeenCalled();
     });
 
     it("uses fresh session for conflicts (no resumeSessionId)", async () => {
@@ -1197,5 +1654,94 @@ describe("reconcile-executor — reattach and requeueRun", () => {
     );
     expect(outcome.status).toBe("stale");
     expect(mockTransitionWorkflowRunCas).toHaveBeenCalledTimes(1);
+  });
+
+  it("requeueRun of a pr-review blocks when the draft gate rejects", async () => {
+    const { ReviewGateError } = await import("./pr-review-service.js");
+    mockAssertDraftGateForReview.mockRejectedValueOnce(
+      new ReviewGateError("draft_gate", "Pull request is a draft"),
+    );
+    const outcome = await executeAction(
+      { kind: "requeueRun", runId: "run-1", trigger: "start_interrupted", reason: "r" },
+      prReviewSnapshot(),
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "review_gate:draft_gate" });
+    expect(mockAssertDraftGateForReview).toHaveBeenCalledWith(
+      "review-1",
+      "requeue_start_interrupted",
+    );
+  });
+
+  it("treats a transient draft-gate read error as an error so reconcile retries", async () => {
+    const { ReviewGateError } = await import("./pr-review-service.js");
+    mockAssertDraftGateForReview.mockRejectedValueOnce(
+      new ReviewGateError(
+        "draft_gate",
+        "Could not verify whether the pull request is a draft",
+        true,
+      ),
+    );
+    const outcome = await executeAction(
+      { kind: "requeueRun", runId: "run-1", trigger: "start_interrupted", reason: "r" },
+      prReviewSnapshot(),
+    );
+    expect(outcome.status).toBe("error");
+    expect(mockEnqueueReviewRun).not.toHaveBeenCalled();
+  });
+
+  it("returns a clean skip when the draft gate rejects a launchReviewRun", async () => {
+    const { ReviewGateError } = await import("./pr-review-service.js");
+    mockEnqueueReviewRun.mockRejectedValueOnce(
+      new ReviewGateError("draft_gate", "Pull request is a draft"),
+    );
+    const snap = prReviewSnapshot();
+    const outcome = await executeAction(
+      {
+        kind: "launchReviewRun",
+        runKind: "initial",
+        trigger: "launch_initial_review",
+        reason: "queued_launch",
+      },
+      snap,
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "review_gate:draft_gate" });
+  });
+
+  it("returns a clean skip when the draft gate rejects submitReview", async () => {
+    const { ReviewGateError } = await import("./pr-review-service.js");
+    mockSubmitReview.mockRejectedValueOnce(
+      new ReviewGateError("draft_gate", "Pull request is a draft"),
+    );
+    const outcome = await executeAction(
+      { kind: "submitReview", trigger: "auto_submit_on_ready", reason: "auto_submit_ready" },
+      prReviewSnapshot(),
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "review_gate:draft_gate" });
+  });
+
+  it("preserves controlIntent and skips the CAS when the draft flip fails before a transition", async () => {
+    mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+    mockMarkPrDraftBeforeWork.mockRejectedValueOnce(new Error("github down"));
+    const snap = repoSnapshot();
+    if (snap.run.kind !== "repo") throw new Error("fixture mismatch");
+    snap.run.status.state = TaskState.NEEDS_ATTENTION;
+    snap.run.status.controlIntent = "retry";
+    snap.run.status.prUrl = "https://github.com/acme/repo/pull/42";
+    snap.run.status.prNumber = 42;
+
+    const outcome = await executeAction(
+      {
+        kind: "transition",
+        to: TaskState.QUEUED,
+        trigger: "user_retry",
+        reason: "retry",
+        clearControlIntent: true,
+      },
+      snap,
+    );
+
+    expect(outcome.status).toBe("error");
+    expect(mockDbUpdate).not.toHaveBeenCalled();
+    expect(mockTransitionTask).not.toHaveBeenCalled();
   });
 });

@@ -19,8 +19,9 @@ import { Queue, Worker } from "bullmq";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { repos, prReviews } from "../db/schema.js";
-import { parseIntEnv, parseRepoUrl, PrReviewState } from "@optio/shared";
+import { parseIntEnv, parseRepoUrl, resolveRepoPlatform, PrReviewState } from "@optio/shared";
 import { getGitPlatformForRepo } from "../services/git-token-service.js";
+import { enqueueReconcile } from "../services/reconcile-queue.js";
 import {
   launchPrReview,
   isOptioAuthoredPr,
@@ -42,11 +43,12 @@ const externalPrReviewQueue = new Queue("external-pr-review", {
 type Filters = NonNullable<(typeof repos.$inferSelect)["externalReviewFilters"]>;
 
 function passesFilters(
-  pr: { draft: boolean; author: string | null; labels: string[] },
+  pr: { draft?: boolean; author: string | null; labels: string[] },
   filters: Filters | null,
+  draftGateActive: boolean,
 ): boolean {
   if (!filters) return true;
-  if (filters.skipDrafts && pr.draft) return false;
+  if (filters.skipDrafts && (draftGateActive ? pr.draft !== false : pr.draft)) return false;
 
   const author = pr.author ?? "";
   if (filters.includeAuthors && filters.includeAuthors.length > 0) {
@@ -126,23 +128,46 @@ export async function sweepExternalPrs(): Promise<void> {
       for (const r of reviews) byUrl.set(r.prUrl, preferredReview(byUrl.get(r.prUrl), r));
 
       const filters = repo.externalReviewFilters ?? null;
+      const draftGateActive =
+        repo.draftGatedReview === true &&
+        resolveRepoPlatform(repo.repoUrl, repo.gitPlatform) === "github";
 
       for (const pr of prs) {
         try {
           const existing = byUrl.get(pr.url);
 
           if (existing) {
-            // Skip in-flight drafting states — reconciler owns those.
-            if (
-              existing.state === PrReviewState.QUEUED ||
-              existing.state === PrReviewState.REVIEWING
-            ) {
-              continue;
-            }
-
-            // User has engaged — don't auto-mutate their review.
-            if (existing.userEngaged) {
-              // But still advance waiting_ci if CI has cleared.
+            if (!draftGateActive) {
+              if (
+                existing.state === PrReviewState.QUEUED ||
+                existing.state === PrReviewState.REVIEWING
+              ) {
+                continue;
+              }
+              if (existing.userEngaged) {
+                if (existing.state === PrReviewState.WAITING_CI) {
+                  const checks = await platform.getCIChecks(ri, pr.headSha).catch(() => []);
+                  const status = determineCheckStatus(checks);
+                  if (status !== "pending") {
+                    await launchPrReview({
+                      prUrl: pr.url,
+                      workspaceId: repo.workspaceId ?? undefined,
+                      origin: existing.origin as "auto" | "manual",
+                      seenVersion: existing.updatedAt,
+                    });
+                  }
+                }
+                continue;
+              }
+              if (pr.headSha && pr.headSha !== existing.headSha) {
+                await launchPrReview({
+                  prUrl: pr.url,
+                  workspaceId: repo.workspaceId ?? undefined,
+                  origin: "auto",
+                  seenVersion: existing.updatedAt,
+                });
+                continue;
+              }
               if (existing.state === PrReviewState.WAITING_CI) {
                 const checks = await platform.getCIChecks(ri, pr.headSha).catch(() => []);
                 const status = determineCheckStatus(checks);
@@ -150,11 +175,47 @@ export async function sweepExternalPrs(): Promise<void> {
                   await launchPrReview({
                     prUrl: pr.url,
                     workspaceId: repo.workspaceId ?? undefined,
-                    origin: existing.origin as "auto" | "manual",
+                    origin: "auto",
                     seenVersion: existing.updatedAt,
                   });
                 }
               }
+              continue;
+            }
+
+            if (existing.state === PrReviewState.REVIEWING) {
+              continue;
+            }
+
+            if (existing.state === PrReviewState.QUEUED) {
+              if (pr.draft === false) {
+                await enqueueReconcile(
+                  { kind: "pr-review", id: existing.id },
+                  { reason: "external_sweep" },
+                );
+              }
+              continue;
+            }
+
+            const manual = existing.origin === "manual" || existing.userEngaged;
+
+            // Waiting on CI — promote when CI clears, including new commits.
+            if (existing.state === PrReviewState.WAITING_CI) {
+              const checks = await platform.getCIChecks(ri, pr.headSha).catch(() => []);
+              const status = determineCheckStatus(checks);
+              if (status !== "pending") {
+                await launchPrReview({
+                  prUrl: pr.url,
+                  workspaceId: repo.workspaceId ?? undefined,
+                  origin: manual ? (existing.origin as "auto" | "manual") : "auto",
+                  seenVersion: existing.updatedAt,
+                });
+              }
+              continue;
+            }
+
+            // User has engaged or the review is manual — don't auto-mutate it.
+            if (manual) {
               continue;
             }
 
@@ -169,19 +230,18 @@ export async function sweepExternalPrs(): Promise<void> {
               continue;
             }
 
-            // Waiting on CI — promote when CI clears.
-            if (existing.state === PrReviewState.WAITING_CI) {
-              const checks = await platform.getCIChecks(ri, pr.headSha).catch(() => []);
-              const status = determineCheckStatus(checks);
-              if (status !== "pending") {
-                await launchPrReview({
-                  prUrl: pr.url,
-                  workspaceId: repo.workspaceId ?? undefined,
-                  origin: "auto",
-                  seenVersion: existing.updatedAt,
-                });
-              }
-              continue;
+            const shouldWake =
+              pr.draft === false &&
+              existing.origin === "auto" &&
+              !existing.userEngaged &&
+              (existing.state === PrReviewState.STALE ||
+                (existing.state === PrReviewState.READY &&
+                  repo.externalReviewMode === "on_pr_post"));
+            if (shouldWake) {
+              await enqueueReconcile(
+                { kind: "pr-review", id: existing.id },
+                { reason: "external_sweep" },
+              );
             }
 
             continue;
@@ -189,7 +249,7 @@ export async function sweepExternalPrs(): Promise<void> {
 
           // No existing review — apply filters, then decide whether to
           // park in waiting_ci or launch immediately.
-          if (!passesFilters(pr, filters)) continue;
+          if (!passesFilters(pr, filters, draftGateActive)) continue;
           if (filters?.skipOptioAuthored && (await isOptioAuthoredPr(pr.url))) continue;
 
           let startInWaitingCi = false;
@@ -207,10 +267,18 @@ export async function sweepExternalPrs(): Promise<void> {
             seenVersion: null,
           });
         } catch (err) {
-          logger.warn(
-            { err, prUrl: pr.url, repoId: repo.id },
-            "external PR review: failed to process PR",
-          );
+          const { ReviewGateError } = await import("../services/pr-review-service.js");
+          if (draftGateActive && err instanceof ReviewGateError && !err.transient) {
+            logger.info(
+              { prUrl: pr.url, repoId: repo.id, reasonCode: err.reasonCode },
+              "external PR review: skipped by review gate",
+            );
+          } else {
+            logger.warn(
+              { err, prUrl: pr.url, repoId: repo.id },
+              "external PR review: failed to process PR",
+            );
+          }
         }
       }
     } catch (err) {

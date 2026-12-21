@@ -8,6 +8,10 @@ import * as taskService from "../services/task-service.js";
 import * as messageService from "../services/task-message-service.js";
 import { deliverTaskMessage } from "../services/task-message-delivery.js";
 import { PROMPT_PRUNED_MESSAGE, isPromptPruned } from "../services/pruned-run.js";
+import {
+  markPrDraftBeforeWork,
+  restorePrReadyIfWorkNotPending,
+} from "../services/pr-draft-sync.js";
 import { publishEvent } from "../services/event-bus.js";
 import { getRedisClient } from "../services/event-bus.js";
 import { taskQueue } from "../workers/task-worker.js";
@@ -159,101 +163,120 @@ export async function messageRoutes(rawApp: FastifyInstance) {
         }
       }
 
-      const message = await messageService.sendMessage({
-        taskId: id,
-        content,
-        mode,
-        userId: req.user?.id,
-        workspaceId: task.workspaceId ?? undefined,
-      });
-
-      // Record the message arrival itself (non-transitioning event) so the
-      // task timeline shows user input even for the running-delivery path.
-      // The interrupt subtype is preserved when applicable.
-      const messageTrigger = mode === "interrupt" ? "user_interrupt" : "user_message";
-      await taskService.recordTaskEvent(
-        id,
-        task.state,
-        messageTrigger,
-        content.slice(0, 200),
-        req.user?.id,
-      );
-
-      const userDisplayName = req.user?.displayName ?? null;
-      await publishEvent({
-        type: "task:message",
-        taskId: id,
-        messageId: message.id,
-        userId: req.user?.id ?? null,
-        userDisplayName,
-        content,
-        mode,
-        createdAt: message.createdAt.toISOString(),
-      });
-
-      if (isRunning) {
-        // Deliver mid-turn: appended to the agent's stdin in its pod, from
-        // any API instance (run-attachment.ts). A failure is recorded on the
-        // message for the UI.
-        await deliverTaskMessage(task, { messageId: message.id, content, mode });
-      } else {
-        // Stopped + resumable: transition to queued and enqueue a resume run
-        // with the user's message as the new prompt. The agent picks up from
-        // the stored session id (if any) so context is preserved.
-        await taskService.transitionTask(
-          id,
-          TaskState.QUEUED,
-          "user_message_resume",
-          content.slice(0, 200),
-        );
-        await taskQueue.add(
-          "process-task",
-          {
-            taskId: id,
-            resumeSessionId: task.sessionId ?? undefined,
-            resumePrompt: content,
-          },
-          {
-            jobId: `${id}-chat-${Date.now()}`,
-            attempts: 1,
-          },
-        );
-        // We'll mark delivery once the worker picks up and writes the first
-        // log; for the chat UX, acking when the resume is queued is accurate
-        // enough — the user's message has been handed off to the agent.
-        await messageService.markDelivered(message.id).catch(() => {});
-        await publishEvent({
-          type: "task:message_delivered",
-          taskId: id,
-          messageId: message.id,
-          timestamp: new Date().toISOString(),
-        });
+      let draftedTarget: Parameters<typeof restorePrReadyIfWorkNotPending>[0] | null = null;
+      if (!isRunning) {
+        const draftTarget = {
+          repoUrl: task.repoUrl,
+          workspaceId: task.workspaceId,
+          prUrl: task.prUrl,
+          prNumber: task.prNumber,
+          taskId: task.id,
+          settings: task.settings,
+        };
+        await markPrDraftBeforeWork(draftTarget);
+        draftedTarget = draftTarget;
       }
 
-      app.log.info(
-        {
+      try {
+        const message = await messageService.sendMessage({
+          taskId: id,
+          content,
+          mode,
+          userId: req.user?.id,
+          workspaceId: task.workspaceId ?? undefined,
+        });
+
+        // Record the message arrival itself (non-transitioning event) so the
+        // task timeline shows user input even for the running-delivery path.
+        // The interrupt subtype is preserved when applicable.
+        const messageTrigger = mode === "interrupt" ? "user_interrupt" : "user_message";
+        await taskService.recordTaskEvent(
+          id,
+          task.state,
+          messageTrigger,
+          content.slice(0, 200),
+          req.user?.id,
+        );
+
+        const userDisplayName = req.user?.displayName ?? null;
+        await publishEvent({
+          type: "task:message",
           taskId: id,
           messageId: message.id,
-          userId: req.user?.id,
-          fromState: task.state,
-          delivery: isRunning ? "running-stdin" : "resume-queue",
-          contentPreview: content.slice(0, 200),
-        },
-        "Task message sent",
-      );
-
-      reply.status(202).send({
-        message: {
-          id: message.id,
-          taskId: message.taskId,
-          userId: message.userId,
-          content: message.content,
-          mode: message.mode,
+          userId: req.user?.id ?? null,
+          userDisplayName,
+          content,
+          mode,
           createdAt: message.createdAt.toISOString(),
-          deliveredAt: isRunning ? null : new Date().toISOString(),
-          ackedAt: null,
-        },
-      });
+        });
+
+        if (isRunning) {
+          // Deliver mid-turn: appended to the agent's stdin in its pod, from
+          // any API instance (run-attachment.ts). A failure is recorded on the
+          // message for the UI.
+          await deliverTaskMessage(task, { messageId: message.id, content, mode });
+        } else {
+          // Stopped + resumable: transition to queued and enqueue a resume run
+          // with the user's message as the new prompt. The agent picks up from
+          // the stored session id (if any) so context is preserved.
+          await taskService.transitionTask(
+            id,
+            TaskState.QUEUED,
+            "user_message_resume",
+            content.slice(0, 200),
+          );
+          await taskQueue.add(
+            "process-task",
+            {
+              taskId: id,
+              resumeSessionId: task.sessionId ?? undefined,
+              resumePrompt: content,
+            },
+            {
+              jobId: `${id}-chat-${Date.now()}`,
+              attempts: 1,
+            },
+          );
+          // We'll mark delivery once the worker picks up and writes the first
+          // log; for the chat UX, acking when the resume is queued is accurate
+          // enough — the user's message has been handed off to the agent.
+          await messageService.markDelivered(message.id).catch(() => {});
+          await publishEvent({
+            type: "task:message_delivered",
+            taskId: id,
+            messageId: message.id,
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        app.log.info(
+          {
+            taskId: id,
+            messageId: message.id,
+            userId: req.user?.id,
+            fromState: task.state,
+            delivery: isRunning ? "running-stdin" : "resume-queue",
+            contentPreview: content.slice(0, 200),
+          },
+          "Task message sent",
+        );
+
+        reply.status(202).send({
+          message: {
+            id: message.id,
+            taskId: message.taskId,
+            userId: message.userId,
+            content: message.content,
+            mode: message.mode,
+            createdAt: message.createdAt.toISOString(),
+            deliveredAt: isRunning ? null : new Date().toISOString(),
+            ackedAt: null,
+          },
+        });
+      } catch (err) {
+        if (draftedTarget) await restorePrReadyIfWorkNotPending(draftedTarget);
+        throw err;
+      }
     },
   );
 

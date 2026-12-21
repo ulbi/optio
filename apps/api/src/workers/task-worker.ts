@@ -62,6 +62,7 @@ import {
 } from "../services/secret-service.js";
 import { registerRunSecrets, runSecretValues } from "../services/log-redaction.js";
 import { getPromptTemplate } from "../services/prompt-template-service.js";
+import { markPrReadyAfterWorkWithRetry } from "../services/pr-draft-sync.js";
 import { podProviderRuntime, resolveProviderForWork } from "../services/model-provider-service.js";
 import * as podPool from "../services/agent-pod-pool.js";
 import { getRuntime } from "../services/container-service.js";
@@ -484,6 +485,11 @@ export function startTaskWorker() {
 
         // Draft PRs when the repo or the task's own settings ask for them.
         const cautious = task.settings?.cautiousMode === true || !!promptConfig.cautiousMode;
+        const draftVars = draftPromptVars({
+          cautious,
+          draftGatedReview: repoConfig?.draftGatedReview === true,
+          platform: parsedRepo?.platform,
+        });
         const trace = await workTraceability(task);
         const renderedPrompt = renderPromptTemplate(promptConfig.template, {
           TASK_FILE: taskFilePath,
@@ -502,7 +508,7 @@ export function startTaskWorker() {
                 ? effectiveAutoMerge(task, repoConfig, true).autoMergeConfirmed
                 : (task.autoMerge ?? promptConfig.autoMerge),
           ),
-          DRAFT_PR: String(cautious),
+          ...draftVars,
           ISSUE_NUMBER: task.ticketExternalId ?? "",
           GIT_PLATFORM_GITLAB: isGitLab ? "true" : "",
           GIT_PLATFORM_CODECOMMIT: isCodeCommit ? "true" : "",
@@ -840,6 +846,10 @@ export function startTaskWorker() {
               "existing_pr_detected",
               existingPr.url,
             );
+            await markPrReadyAtRunEnd(task, {
+              url: existingPr.url,
+              number: existingPr.number,
+            });
             return;
           }
         }
@@ -1385,6 +1395,12 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     await repoPool.updateWorktreeState(taskId, "preserved");
     await taskService.transitionTask(taskId, TaskState.PR_OPENED, "pr_detected", detectedPrUrl);
     log.info({ prUrl: detectedPrUrl }, "PR opened");
+    const readyPrUrl = prReadyFlipAfterRun({
+      outcomeKind,
+      success: result.success,
+      detectedPrUrl,
+    });
+    if (readyPrUrl) await markPrReadyAtRunEnd(task, { url: readyPrUrl });
   } else if (outcomeKind === "success") {
     // External PR reviews no longer run here — they execute under
     // pr_review_runs via pr-review-worker.ts. Subtask reviews
@@ -1438,6 +1454,10 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
           { prUrl: apiFallbackPr.url },
           "PR found via API fallback after successful agent exit",
         );
+        await markPrReadyAtRunEnd(task, {
+          url: apiFallbackPr.url,
+          number: apiFallbackPr.number,
+        });
       } else {
         await repoPool.updateWorktreeState(taskId, "preserved");
         await taskService.transitionTask(
@@ -1938,6 +1958,47 @@ export function classifyRunOutcome(opts: {
   if (!opts.sessionId && !opts.isReviewTask) return "no_output";
   if (opts.detectedPrUrl && !opts.isReviewTask) return "pr_opened";
   return opts.success ? "success" : "failure";
+}
+
+export function draftPromptVars(input: {
+  cautious: boolean;
+  draftGatedReview: boolean | null | undefined;
+  platform: string | null | undefined;
+}): { DRAFT_PR: string; DRAFT_UNTIL_READY: string } {
+  return {
+    DRAFT_PR: String(input.cautious),
+    DRAFT_UNTIL_READY: String(
+      !input.cautious && input.draftGatedReview === true && input.platform === "github",
+    ),
+  };
+}
+
+export function prReadyFlipAfterRun(input: {
+  outcomeKind: ReturnType<typeof classifyRunOutcome>;
+  success: boolean;
+  detectedPrUrl: string | undefined | null;
+}): string | null {
+  if (input.outcomeKind !== "pr_opened" || !input.success || !input.detectedPrUrl) return null;
+  return input.detectedPrUrl;
+}
+
+export async function markPrReadyAtRunEnd(
+  task: {
+    id: string;
+    repoUrl?: string | null;
+    workspaceId?: string | null;
+    settings?: { cautiousMode?: boolean | null } | null;
+  },
+  pr: { url: string; number?: number | null },
+): Promise<boolean> {
+  return markPrReadyAfterWorkWithRetry({
+    repoUrl: task.repoUrl,
+    workspaceId: task.workspaceId,
+    prUrl: pr.url,
+    prNumber: pr.number ?? null,
+    taskId: task.id,
+    settings: task.settings,
+  });
 }
 
 export function shouldEscalateNoPr(opts: {

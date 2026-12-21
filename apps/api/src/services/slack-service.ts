@@ -279,18 +279,35 @@ export async function handleSlackAction(
       const task = await taskService.getTask(taskId);
       if (!task) return { text: `:x: Task not found: ${taskId}` };
 
+      const draftTarget = {
+        repoUrl: task.repoUrl,
+        workspaceId: task.workspaceId,
+        prUrl: task.prUrl,
+        prNumber: task.prNumber,
+        taskId: task.id,
+        settings: task.settings,
+      };
+      let drafted = false;
+      let restorePrReady:
+        typeof import("./pr-draft-sync.js").restorePrReadyIfWorkNotPending | null = null;
       try {
+        const { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } =
+          await import("./pr-draft-sync.js");
+        restorePrReady = restorePrReadyIfWorkNotPending;
+        await markPrDraftBeforeWork(draftTarget);
+        drafted = true;
         await taskService.transitionTask(taskId, TaskState.QUEUED, "slack_retry");
         const { taskQueue } = await import("../workers/task-worker.js");
         await taskQueue.add(
           "process-task",
-          { taskId },
+          { taskId, restartFromBranch: !!task.prUrl },
           { jobId: `${taskId}-slack-retry-${Date.now()}`, attempts: 1 },
         );
         return {
           text: `:arrows_counterclockwise: Task *${task.title}* has been queued for retry.`,
         };
       } catch (err) {
+        if (drafted && restorePrReady) await restorePrReady(draftTarget);
         return {
           text: `:x: Failed to retry task: ${err instanceof Error ? err.message : String(err)}`,
         };

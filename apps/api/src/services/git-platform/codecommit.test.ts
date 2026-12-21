@@ -358,6 +358,13 @@ describe("CodeCommitPlatform", () => {
     });
   });
 
+  describe("setPullRequestDraft", () => {
+    it("is a no-op that makes no AWS call", async () => {
+      await expect(platform.setPullRequestDraft(ri, 42, true)).resolves.toBeUndefined();
+      expect(ccMock.calls()).toHaveLength(0);
+    });
+  });
+
   describe("getRepoMetadata", () => {
     it("maps GetRepository to RepoMetadata", async () => {
       ccMock.on(GetRepositoryCommand).resolves({

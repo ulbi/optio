@@ -32,6 +32,14 @@ beforeAll(async () => {
       what: { prompt: "echo managed" },
     }),
   );
+  await fs.writeFile(
+    path.join(dir, "e2e-repo.yaml"),
+    manifest("Repo", "e2e/managed-repo", {
+      url: "https://github.com/e2e/managed-repo",
+      draftGatedReview: true,
+      maxAutoRereviews: 4,
+    }),
+  );
   server = await startApiServer({
     env: { OPTIO_CONFIG_DIR: dir, OPTIO_CONFIG_INTERVAL: "600000" },
   });
@@ -83,8 +91,49 @@ describe("config as code over HTTP", () => {
     );
     expect(status.enabled).toBe(true);
     expect(status.source!.path).toBe(dir);
-    expect(status.source!.lastSync!.summary).toMatchObject({ created: 2, errors: 0 });
+    expect(status.source!.lastSync!.summary).toMatchObject({ created: 3, errors: 0 });
     expect(status.schemaUrl).toMatch(/\/api\/config\/schema\.json$/);
+  });
+
+  it("applies a Repo manifest with draftGatedReview and maxAutoRereviews and returns them", async () => {
+    const repos = await api<{
+      repos: Array<{
+        id: string;
+        fullName: string;
+        draftGatedReview: boolean;
+        maxAutoRereviews: number | null;
+      }>;
+    }>("/api/repos");
+    const repo = repos.body.repos.find((r) => r.fullName === "e2e/managed-repo");
+    expect(repo).toMatchObject({ draftGatedReview: true, maxAutoRereviews: 4 });
+
+    const patch = await api<{
+      repo: { draftGatedReview: boolean; maxAutoRereviews: number | null };
+    }>(`/api/repos/${repo!.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ draftGatedReview: false, maxAutoRereviews: null }),
+    });
+    expect(patch.status).toBe(200);
+    expect(patch.body.repo).toMatchObject({ draftGatedReview: false, maxAutoRereviews: null });
+
+    const sync = await api<{
+      items: Array<{ name: string; action: string; reverted?: boolean }>;
+    }>("/api/config/source/sync", { method: "POST" });
+    expect(sync.body.items.find((i) => i.name === "e2e/managed-repo")).toMatchObject({
+      action: "update",
+      reverted: true,
+    });
+    const after = await api<{
+      repos: Array<{
+        fullName: string;
+        draftGatedReview: boolean;
+        maxAutoRereviews: number | null;
+      }>;
+    }>("/api/repos");
+    expect(after.body.repos.find((r) => r.fullName === "e2e/managed-repo")).toMatchObject({
+      draftGatedReview: true,
+      maxAutoRereviews: 4,
+    });
   });
 
   it("shows managedBy on the Work list row and the prompt, through the response schemas", async () => {

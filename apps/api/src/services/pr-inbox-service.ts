@@ -33,6 +33,7 @@ import {
 import * as taskService from "./task-service.js";
 import { attachTaskPr } from "./task-pr-service.js";
 import { controlTask } from "./task-control-service.js";
+import { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } from "./pr-draft-sync.js";
 import { planNewWork, workChangeError, type WorkActor } from "./work-ownership.js";
 
 /**
@@ -76,7 +77,7 @@ async function readRepoFacts(
     platform: ri.platform,
     repoFullName: `${ri.owner}/${ri.repo}`,
     author: pr.author,
-    draft: pr.draft,
+    draft: pr.draft ?? false,
     createdAt: pr.createdAt,
     updatedAt: pr.updatedAt,
     headBranch: pr.headBranch ?? null,
@@ -544,24 +545,37 @@ export async function sendPrToAgent(input: {
   });
   const plan = await planNewWork({}, actor, { agentType, agentOptions: null, runsOn: "pod" });
   if (!plan.ok) throw new PrInboxError(plan.error, plan.status);
-  const task = await taskService.submitTask(
-    {
-      ownerUserId: plan.ownerUserId,
-      podSecrets: plan.podSecrets ?? null,
-      title: prAgentTitle(facts, input.action),
-      prompt: prAgentPrompt(facts, input.action),
-      repoUrl: repo.repoUrl,
-      repoBranch: facts.headBranch,
-      agentType,
-      metadata: { source: "pr-inbox", prUrl: facts.url, prAction: input.action },
-      workspaceId: actor.workspaceId,
-    },
-    actor.userId ?? undefined,
-    // Track the PR before the task can run, so its lifecycle follows that PR.
-    async (created) => {
-      await attachTaskPr(created, facts.url);
-    },
-  );
+  const draftTarget = {
+    repoUrl: repo.repoUrl,
+    workspaceId: actor.workspaceId,
+    prUrl: facts.url,
+    prNumber: facts.number,
+  };
+  await markPrDraftBeforeWork(draftTarget);
+  let task;
+  try {
+    task = await taskService.submitTask(
+      {
+        ownerUserId: plan.ownerUserId,
+        podSecrets: plan.podSecrets ?? null,
+        title: prAgentTitle(facts, input.action),
+        prompt: prAgentPrompt(facts, input.action),
+        repoUrl: repo.repoUrl,
+        repoBranch: facts.headBranch,
+        agentType,
+        metadata: { source: "pr-inbox", prUrl: facts.url, prAction: input.action },
+        workspaceId: actor.workspaceId,
+      },
+      actor.userId ?? undefined,
+      // Track the PR before the task can run, so its lifecycle follows that PR.
+      async (created) => {
+        await attachTaskPr(created, facts.url);
+      },
+    );
+  } catch (err) {
+    await restorePrReadyIfWorkNotPending(draftTarget);
+    throw err;
+  }
   invalidatePrInboxRepo(repo.repoUrl);
   return { taskId: task.id, mode: "created" };
 }

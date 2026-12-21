@@ -12,6 +12,7 @@ import { prReviews, taskPrs, tasks, users } from "../db/schema.js";
 import { insertRepo, insertTask, insertWorkspace } from "../test-utils/integration/fixtures.js";
 
 const fetchFacts = vi.fn<(...a: unknown[]) => Promise<PrFacts[]>>();
+const mockSetPullRequestDraft = vi.fn();
 vi.mock("./git-platform/github-pr-facts.js", () => ({
   fetchGitHubPrFacts: (...a: unknown[]) => fetchFacts(...a),
 }));
@@ -22,6 +23,7 @@ vi.mock("./git-token-service.js", async (orig) => ({
       getPullRequest: async () => {
         throw new Error("offline");
       },
+      setPullRequestDraft: (...a: unknown[]) => mockSetPullRequestDraft(...a),
     },
     ri: parseRepoUrl(repoUrl),
     token: "tok",
@@ -29,6 +31,7 @@ vi.mock("./git-token-service.js", async (orig) => ({
 }));
 
 const inbox = await import("./pr-inbox-service.js");
+const taskService = await import("./task-service.js");
 
 function facts(url: string, over: Partial<PrFacts> = {}): PrFacts {
   return {
@@ -79,6 +82,8 @@ describe("pr-inbox-service", () => {
   beforeEach(() => {
     inbox.clearPrInboxCache();
     fetchFacts.mockReset();
+    mockSetPullRequestDraft.mockReset();
+    mockSetPullRequestDraft.mockResolvedValue(undefined);
   });
 
   it("handles: sign-in username for GitHub accounts, linked handles over it, cleared again", async () => {
@@ -239,6 +244,124 @@ describe("pr-inbox-service", () => {
     await expect(
       inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
     ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("send to agent: marks a new task's PR draft before it queues when the repo is draft-gated", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft",
+      fullName: "acme/draft",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft", headBranch: "fix-it" }),
+    ]);
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+
+    const res = await inbox.sendPrToAgent({
+      prUrl: url,
+      action: "fix_ci",
+      actor,
+      agentType: "claude-code",
+    });
+
+    expect(res.mode).toBe("created");
+    expect(mockSetPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 9, true);
+  });
+
+  it("send to agent: creates no task when marking the PR draft fails", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    const repo = await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-fail",
+      fullName: "acme/draft-fail",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-fail/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-fail", headBranch: "fix-it" }),
+    ]);
+    mockSetPullRequestDraft.mockRejectedValueOnce(new Error("draft flip failed"));
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+
+    await expect(
+      inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+    ).rejects.toThrow("draft flip failed");
+
+    const rows = await db.select().from(tasks).where(eq(tasks.workspaceId, ws.id));
+    expect(rows).toEqual([]);
+    expect(repo.repoUrl).toBe("https://github.com/acme/draft-fail");
+  });
+
+  it("send to agent: restores the PR ready when submitting the new task fails after marking it draft", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-submit-fail",
+      fullName: "acme/draft-submit-fail",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-submit-fail/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-submit-fail", headBranch: "fix-it" }),
+    ]);
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    const spy = vi
+      .spyOn(taskService, "submitTask")
+      .mockRejectedValueOnce(new Error("submit failed"));
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("submit failed");
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true, false]);
+    const rows = await db.select().from(tasks).where(eq(tasks.workspaceId, ws.id));
+    expect(rows).toEqual([]);
+  });
+
+  it("send to agent: resumes the owning task after marking its PR draft", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    const repo = await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/owned",
+      fullName: "acme/owned",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/owned/pull/11";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/owned", headBranch: "fix-it", number: 11 }),
+    ]);
+    const task = await insertTask({
+      workspaceId: ws.id,
+      repoUrl: repo.repoUrl,
+      state: "needs_attention",
+      prUrl: url,
+      sessionId: "session-1",
+      createdBy: me.id,
+      title: "Owning task",
+    });
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+
+    const res = await inbox.sendPrToAgent({
+      prUrl: url,
+      action: "fix_ci",
+      actor,
+      agentType: "claude-code",
+    });
+
+    expect(res).toEqual({ taskId: task.id, mode: "resumed" });
+    expect(mockSetPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 11, true);
+    const [updated] = await db.select().from(tasks).where(eq(tasks.id, task.id));
+    expect(updated.state).toBe("queued");
   });
 
   it("send to agent: refuses forks and PRs outside the workspace", async () => {

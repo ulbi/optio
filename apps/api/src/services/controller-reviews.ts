@@ -83,6 +83,10 @@ export async function controlControllerReview(
     const result = await reviews.submitReview(id, p.actor.userId ?? undefined);
     return { id, state: result.review.state, reviewUrl: result.reviewUrl };
   }
+  if (action === "rereview") {
+    const result = await reviews.reReview(id, p.actor.userId ?? undefined);
+    return { id, action, accepted: true, state: result.review.state, runId: result.run.id };
+  }
   await reviews.setControlIntent(id, action);
   return { id, action, accepted: true };
 }

@@ -232,6 +232,31 @@ describe("repo-service", () => {
       expect(captured.map((v) => v.gitPlatform)).toEqual(["github", "github", "gitlab", "github"]);
     });
 
+    it("persists draftGatedReview and maxAutoRereviews on create", async () => {
+      let capturedValues: any;
+      (db.insert as any) = vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation((vals: any) => {
+          capturedValues = vals;
+          return {
+            onConflictDoUpdate: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([{ id: "r-1", ...vals }]),
+            }),
+          };
+        }),
+      });
+
+      await createRepo({
+        repoUrl: "https://github.com/o/r",
+        fullName: "o/r",
+        workspaceId: "ws-custom",
+        draftGatedReview: true,
+        maxAutoRereviews: 4,
+      });
+
+      expect(capturedValues.draftGatedReview).toBe(true);
+      expect(capturedValues.maxAutoRereviews).toBe(4);
+    });
+
     it("uses provided workspaceId", async () => {
       let capturedValues: any;
       (db.insert as any) = vi.fn().mockReturnValue({

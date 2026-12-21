@@ -482,6 +482,8 @@ export const repos = pgTable(
     }>(),
     externalReviewWaitForCi: boolean("external_review_wait_for_ci").notNull().default(true),
     maxAutoResumes: integer("max_auto_resumes"), // null = use OPTIO_MAX_AUTO_RESUMES env var or default (10)
+    draftGatedReview: boolean("draft_gated_review").notNull().default(false),
+    maxAutoRereviews: integer("max_auto_rereviews"),
     encryptedSlackWebhookUrl: bytea("encrypted_slack_webhook_url"), // AES-256-GCM encrypted Slack webhook URL
     slackWebhookUrlIv: bytea("slack_webhook_url_iv"),
     slackWebhookUrlAuthTag: bytea("slack_webhook_url_auth_tag"),

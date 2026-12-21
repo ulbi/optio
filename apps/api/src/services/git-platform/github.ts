@@ -2,6 +2,8 @@ import { githubRepoApiUrl } from "./github-url.js";
 import { browseGitHubRepos } from "../github-repo-browse-service.js";
 import type { Branch, BrowsableRepository, PlatformLocation } from "@optio/shared";
 import { defaultBranchFirst, filterBranches } from "./pr-search.js";
+import { githubGraphqlUrl } from "./github-pr-facts.js";
+import { logger } from "../../logger.js";
 import type {
   GitPlatform,
   RepoIdentifier,
@@ -587,6 +589,43 @@ export class GitHubPlatform implements GitPlatform {
     });
   }
 
+  async setPullRequestDraft(ri: RepoIdentifier, number: number, draft: boolean): Promise<void> {
+    const data = await this.fetchJson<any>(this.url(ri, `/pulls/${number}`), {
+      redirect: "error",
+      headers: this.headers(),
+    });
+    const pr = mapPr(data);
+    if (pr.state !== "open" || pr.merged) {
+      logger.info(
+        { repo: `${ri.owner}/${ri.repo}`, prNumber: number, prUrl: pr.url, draft },
+        "Skipping draft toggle for closed or merged pull request",
+      );
+      return;
+    }
+    if (typeof pr.draft === "boolean" && pr.draft === draft) return;
+    const pullRequestId = typeof data.node_id === "string" ? data.node_id : "";
+    if (!pullRequestId) throw new Error(`GitHub pull request ${number} has no node id`);
+    const mutation = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+    const inputType = draft
+      ? "ConvertPullRequestToDraftInput"
+      : "MarkPullRequestReadyForReviewInput";
+    const query = `mutation SetDraft($input: ${inputType}!) { ${mutation}(input: $input) { pullRequest { id isDraft } } }`;
+    const result = await this.fetchJson<{ errors?: Array<{ message?: string }> }>(
+      githubGraphqlUrl(ri.apiBaseUrl),
+      {
+        method: "POST",
+        redirect: "error",
+        headers: this.headers(true),
+        body: JSON.stringify({ query, variables: { input: { pullRequestId } } }),
+      },
+    );
+    if (result.errors?.length) {
+      throw new Error(
+        `GitHub GraphQL error: ${result.errors.map((e) => e.message ?? "unknown").join("; ")}`,
+      );
+    }
+  }
+
   async submitReview(
     ri: RepoIdentifier,
     prNumber: number,
@@ -788,7 +827,7 @@ function mapPr(data: any): PullRequest {
     state: data.state === "open" ? "open" : "closed",
     merged: data.merged ?? false,
     mergeable: data.mergeable ?? null,
-    draft: data.draft ?? false,
+    draft: typeof data.draft === "boolean" ? data.draft : undefined,
     headSha: data.head?.sha ?? "",
     baseBranch: data.base?.ref ?? "",
     baseRepo: data.base?.repo?.full_name,

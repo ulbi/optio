@@ -14,6 +14,8 @@ const browseRepos = vi.fn();
 const browseGitHubRepos = vi.fn();
 const validateRepo = vi.fn();
 const listSecrets = vi.fn();
+const createRepoConfig = vi.fn();
+const updateRepo = vi.fn();
 vi.mock("@/lib/api-client", () => ({
   api: {
     getOptioSettings: () => Promise.resolve({ settings: null }),
@@ -21,6 +23,8 @@ vi.mock("@/lib/api-client", () => ({
     browseRepos: (...a: unknown[]) => browseRepos(...a),
     browseGitHubRepos: (...a: unknown[]) => browseGitHubRepos(...a),
     validateRepo: (...a: unknown[]) => validateRepo(...a),
+    createRepoConfig: (...a: unknown[]) => createRepoConfig(...a),
+    updateRepo: (...a: unknown[]) => updateRepo(...a),
   },
 }));
 
@@ -50,6 +54,8 @@ beforeEach(() => {
   });
   validateRepo.mockReset();
   listSecrets.mockReset().mockResolvedValue({ secrets: [] });
+  createRepoConfig.mockReset().mockResolvedValue({ repo: { id: "repo-1" } });
+  updateRepo.mockReset().mockResolvedValue({ repo: {} });
 });
 
 afterEach(() => {
@@ -121,6 +127,53 @@ describe("Add repository with GitHub and GitLab offered (full profile)", () => {
         "https://git.example.com/team/app",
         undefined,
         "gitlab",
+      ),
+    );
+  });
+});
+
+describe("Add repository draft-gated review settings", () => {
+  async function goToReviewStep() {
+    validateRepo.mockResolvedValue({
+      valid: true,
+      repo: { fullName: "owner/repo", defaultBranch: "main", isPrivate: true },
+    });
+    render(<NewRepoPage />);
+    const url = screen.getByPlaceholderText("https://github.com/owner/repo");
+    fireEvent.change(url, { target: { value: "https://github.com/owner/repo" } });
+    fireEvent.click(screen.getByRole("button", { name: /Validate/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Continue/ })).not.toBeDisabled(),
+    );
+    for (let i = 0; i < 3; i++) {
+      fireEvent.click(screen.getByRole("button", { name: /Continue/ }));
+    }
+    return screen.findByRole("checkbox", { name: /Review only when ready for review/ });
+  }
+
+  it("shows both settings on the PR lifecycle step and sends them on create", async () => {
+    const toggle = await goToReviewStep();
+    expect(toggle).not.toBeChecked();
+    const limit = screen.getByLabelText("Auto re-reviews per PR") as HTMLInputElement;
+    expect(limit.value).toBe("");
+    fireEvent.click(toggle);
+    fireEvent.change(limit, { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: /Create Repository/ }));
+    await waitFor(() =>
+      expect(updateRepo).toHaveBeenCalledWith(
+        "repo-1",
+        expect.objectContaining({ draftGatedReview: true, maxAutoRereviews: 5 }),
+      ),
+    );
+  });
+
+  it("sends null for an empty auto re-review limit", async () => {
+    await goToReviewStep();
+    fireEvent.click(screen.getByRole("button", { name: /Create Repository/ }));
+    await waitFor(() =>
+      expect(updateRepo).toHaveBeenCalledWith(
+        "repo-1",
+        expect.objectContaining({ draftGatedReview: false, maxAutoRereviews: null }),
       ),
     );
   });

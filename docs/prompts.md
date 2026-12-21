@@ -4,6 +4,10 @@ The built-in task and review prompts use GitLab commands for a GitLab repository
 
 A deployment admin can choose **Add starter prompts** on the Prompts page. The starters cover common jobs such as a skill, a review, documentation, tests and a refactor. The same control restores missing or edited starters without duplicating them or replacing a person's own prompt with the same name. Starter prompts belong to no workspace and every workspace sees them, which is why a workspace admin cannot restore them, edit them or delete them: a prompt with no workspace is read-only to everyone but a deployment admin. Boot-time seeding is off unless `OPTIO_STARTER_PROMPTS=true` (Helm `prompts.starters`). Linked starter templates select their platform conditional from the repository when instantiated.
 
+## Draft-gated review
+
+`DRAFT_UNTIL_READY` is rendered only for GitHub repositories when the repository's `draftGatedReview` is enabled and neither the task nor the repository sets `cautiousMode`. It adds `--draft` to `gh pr create` and tells the agent that the orchestrator marks the PR ready for review after the task completes. GitLab and CodeCommit repositories receive no draft instruction. See [Draft-gated review](pull-requests.md#draft-gated-review).
+
 ## Traceability
 
 Traceability adds the original Jira key, the requester and a link to the run to the pull or merge request and to each commit. It is off for every repository until a deployment admin lists the repositories it applies to in `OPTIO_WORK_TRACEABILITY_REPOS` (Helm `tickets.traceability.repos`): comma-separated repository URLs, or `https://host/group/*` for every repository under a group.

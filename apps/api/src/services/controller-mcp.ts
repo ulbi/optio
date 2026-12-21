@@ -166,7 +166,14 @@ export function createControllerMcp(
           return { content: [{ type: "text" as const, text }] };
         } catch (err) {
           const known = err instanceof controller.ControllerError || err instanceof WorkError;
-          if (!known)
+          const { ReviewGateError } = await import("./pr-review-service.js");
+          const gate = err instanceof ReviewGateError;
+          if (gate)
+            logger.warn(
+              { reasonCode: err.reasonCode, tool: name },
+              "Controller tool rejected by review gate",
+            );
+          else if (!known)
             logger.error(
               { errorType: err instanceof Error ? err.name : "unknown", tool: name },
               "Controller tool failed",
@@ -177,11 +184,14 @@ export function createControllerMcp(
               {
                 type: "text" as const,
                 text: JSON.stringify({
-                  error:
-                    known || err instanceof SessionApprovalError
-                      ? err.message
-                      : "Controller operation failed. Check the work state before retrying.",
-                  status: known ? err.status : 500,
+                  error: known
+                    ? err.message
+                    : gate
+                      ? `${err.reasonCode}: ${err.message}`
+                      : err instanceof SessionApprovalError
+                        ? err.message
+                        : "Controller operation failed. Check the work state before retrying.",
+                  status: known ? err.status : gate ? 409 : 500,
                 }),
               },
             ],

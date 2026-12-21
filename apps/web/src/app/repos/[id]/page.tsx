@@ -101,6 +101,8 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
   });
   const [reviewDepth, setReviewDepth] = useState<"thorough" | "light" | null>(null);
   const [cautiousMode, setCautiousMode] = useState(false);
+  const [draftGatedReview, setDraftGatedReview] = useState(false);
+  const [maxAutoRereviews, setMaxAutoRereviews] = useState("");
   const [defaultAgentType, setDefaultAgentType] = useState("claude-code");
   const [promptOverride, setPromptOverride] = useState("");
   const [useCustomPrompt, setUseCustomPrompt] = useState(false);
@@ -186,6 +188,8 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
           r.reviewDepth === "thorough" || r.reviewDepth === "light" ? r.reviewDepth : null,
         );
         setCautiousMode(r.cautiousMode ?? false);
+        setDraftGatedReview(r.draftGatedReview ?? false);
+        setMaxAutoRereviews(r.maxAutoRereviews != null ? String(r.maxAutoRereviews) : "");
         setDefaultAgentType(r.defaultAgentType ?? "claude-code");
         setAutoResume(r.autoResume ?? false);
         setPlanningModeEnabled(r.planningModeEnabled ?? false);
@@ -282,6 +286,8 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
         autoMerge: cautiousMode ? false : autoMerge,
         ...(!cautiousMode && autoMerge && autoMergeConfirmed ? { autoMergeConfirmed: true } : {}),
         cautiousMode,
+        draftGatedReview,
+        maxAutoRereviews: maxAutoRereviews.trim() === "" ? null : Number(maxAutoRereviews),
         autoResume,
         planningModeEnabled,
         maxConcurrentTasks,
@@ -1133,6 +1139,52 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
                 {externalReviewMode === "on_pr_post" &&
                   "Optio will auto-generate AND auto-post the review as a comment on the PR."}
               </p>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t border-border">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftGatedReview}
+                  onChange={(e) => setDraftGatedReview(e.target.checked)}
+                  className="w-4 h-4 rounded mt-0.5"
+                />
+                <div>
+                  <span className="text-sm">Review only when ready for review</span>
+                  <p className="text-[10px] text-text-muted/60 mt-0.5">
+                    Reviews start only for PRs that are ready for review, not drafts. GitHub only.
+                  </p>
+                </div>
+              </label>
+              {cautiousMode && draftGatedReview && (
+                <div className="p-3 rounded-md bg-warning/10 border border-warning/30">
+                  <p className="text-xs text-warning">
+                    Warning: Cautious Mode takes precedence over draft-gated review. While Cautious
+                    Mode is on, PRs stay drafts and draft-gated review has no effect.
+                  </p>
+                </div>
+              )}
+              <div>
+                <label
+                  htmlFor="repo-max-auto-rereviews"
+                  className="block text-xs text-text-muted mb-1"
+                >
+                  Auto re-reviews per PR
+                </label>
+                <input
+                  id="repo-max-auto-rereviews"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={maxAutoRereviews}
+                  onChange={(e) => setMaxAutoRereviews(e.target.value)}
+                  placeholder="3"
+                  className={inputClass()}
+                />
+                <p className="text-[10px] text-text-muted/60 mt-1">
+                  Leave empty for the default of 3.
+                </p>
+              </div>
             </div>
 
             {(externalReviewMode === "on_pr_hold" || externalReviewMode === "on_pr_post") && (

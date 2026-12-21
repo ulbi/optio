@@ -26,6 +26,13 @@ vi.mock("../workers/task-worker.js", () => ({
   taskQueue: { add: vi.fn() },
 }));
 
+const markPrDraftBeforeWork = vi.fn();
+const restorePrReadyIfWorkNotPending = vi.fn();
+vi.mock("./pr-draft-sync.js", () => ({
+  markPrDraftBeforeWork: (...a: unknown[]) => markPrDraftBeforeWork(...a),
+  restorePrReadyIfWorkNotPending: (...a: unknown[]) => restorePrReadyIfWorkNotPending(...a),
+}));
+
 vi.stubGlobal(
   "fetch",
   vi.fn(() => Promise.resolve({ ok: true, text: () => Promise.resolve("ok") })),
@@ -89,6 +96,8 @@ function makeRepoConfig(overrides: Partial<RepoRecord> = {}): RepoRecord {
     externalReviewFilters: null,
     externalReviewWaitForCi: true,
     maxAutoResumes: null,
+    draftGatedReview: false,
+    maxAutoRereviews: null,
     slackWebhookUrl: "https://hooks.slack.com/services/T00/B00/xxx",
     slackChannel: null,
     slackNotifyOn: null,
@@ -443,7 +452,95 @@ describe("notifySlackOnTransition", () => {
 });
 
 describe("handleSlackAction", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    markPrDraftBeforeWork.mockResolvedValue(undefined);
+    restorePrReadyIfWorkNotPending.mockResolvedValue(undefined);
+  });
+
+  it("marks an open PR draft before the Slack retry transition", async () => {
+    const taskService = await import("./task-service.js");
+    const { taskQueue } = await import("../workers/task-worker.js");
+
+    vi.mocked(taskService.getTask).mockResolvedValueOnce({
+      id: "task-ha-draft",
+      title: "Retry draft",
+      state: "failed",
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      settings: { cautiousMode: false },
+    } as any);
+    vi.mocked(taskService.transitionTask).mockResolvedValueOnce(undefined as any);
+    vi.mocked(taskQueue.add).mockResolvedValueOnce(undefined as any);
+
+    const result = await handleSlackAction("retry_task", "task-ha-draft");
+
+    expect(result.text).toContain("queued for retry");
+    expect(markPrDraftBeforeWork).toHaveBeenCalledWith({
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      taskId: "task-ha-draft",
+      settings: { cautiousMode: false },
+    });
+    expect(markPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(taskService.transitionTask).mock.invocationCallOrder[0],
+    );
+  });
+
+  it("does not retry or enqueue when marking the PR draft fails", async () => {
+    const taskService = await import("./task-service.js");
+    const { taskQueue } = await import("../workers/task-worker.js");
+
+    vi.mocked(taskService.getTask).mockResolvedValueOnce({
+      id: "task-ha-draft-fail",
+      title: "Retry draft fail",
+      state: "failed",
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+    } as any);
+    markPrDraftBeforeWork.mockRejectedValueOnce(new Error("github down"));
+
+    const result = await handleSlackAction("retry_task", "task-ha-draft-fail");
+
+    expect(result.text).toContain("Failed to retry task");
+    expect(result.text).toContain("github down");
+    expect(taskService.transitionTask).not.toHaveBeenCalled();
+    expect(taskQueue.add).not.toHaveBeenCalled();
+    expect(restorePrReadyIfWorkNotPending).not.toHaveBeenCalled();
+  });
+
+  it("restores the PR ready when the Slack retry transition fails after marking it draft", async () => {
+    const taskService = await import("./task-service.js");
+    const { taskQueue } = await import("../workers/task-worker.js");
+    const target = {
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      taskId: "task-ha-draft-race",
+      settings: { cautiousMode: false },
+    };
+
+    vi.mocked(taskService.getTask).mockResolvedValueOnce({
+      id: target.taskId,
+      title: "Retry draft race",
+      state: "failed",
+      ...target,
+    } as any);
+    vi.mocked(taskService.transitionTask).mockRejectedValueOnce(new Error("state race"));
+
+    const result = await handleSlackAction("retry_task", target.taskId);
+
+    expect(result.text).toContain("Failed to retry task");
+    expect(restorePrReadyIfWorkNotPending).toHaveBeenCalledWith(target);
+    expect(taskQueue.add).not.toHaveBeenCalled();
+  });
 
   it("retries failed task on retry_task action", async () => {
     const taskService = await import("./task-service.js");
@@ -462,10 +559,49 @@ describe("handleSlackAction", () => {
     expect(taskService.transitionTask).toHaveBeenCalledWith("task-ha-1", "queued", "slack_retry");
     expect(taskQueue.add).toHaveBeenCalledWith(
       "process-task",
-      { taskId: "task-ha-1" },
+      { taskId: "task-ha-1", restartFromBranch: false },
       expect.objectContaining({ attempts: 1 }),
     );
     expect(result.text).toContain("Retry me");
+    expect(result.text).toContain("queued for retry");
+  });
+
+  it("retries a failed task with an open PR from the PR branch after marking it draft", async () => {
+    const taskService = await import("./task-service.js");
+    const { taskQueue } = await import("../workers/task-worker.js");
+    const task = {
+      id: "task-ha-pr",
+      title: "Retry with PR",
+      state: "failed",
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      settings: { cautiousMode: false },
+    };
+    vi.mocked(taskService.getTask).mockResolvedValueOnce(task as any);
+    vi.mocked(taskService.transitionTask).mockResolvedValueOnce(undefined as any);
+    vi.mocked(taskQueue.add).mockResolvedValueOnce(undefined as any);
+    markPrDraftBeforeWork.mockResolvedValue(undefined);
+
+    const result = await handleSlackAction("retry_task", task.id);
+
+    expect(markPrDraftBeforeWork).toHaveBeenCalledWith({
+      repoUrl: task.repoUrl,
+      workspaceId: task.workspaceId,
+      prUrl: task.prUrl,
+      prNumber: task.prNumber,
+      taskId: task.id,
+      settings: task.settings,
+    });
+    expect(markPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(taskService.transitionTask).mock.invocationCallOrder[0],
+    );
+    expect(taskQueue.add).toHaveBeenCalledWith(
+      "process-task",
+      { taskId: task.id, restartFromBranch: true },
+      expect.objectContaining({ attempts: 1 }),
+    );
     expect(result.text).toContain("queued for retry");
   });
 

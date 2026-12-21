@@ -1,4 +1,5 @@
 import { getDefaultWorkspaceId } from "./repo-service.js";
+import { countRecentAutoRereviews, resolveMaxAutoRereviews } from "./pr-review-service.js";
 import { readPrReviews } from "./pr-review-state.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
@@ -10,7 +11,6 @@ import {
   taskEvents,
   prReviews,
   prReviewRuns,
-  prReviewEvents,
   persistentAgents,
   persistentAgentMessages,
   agentPods,
@@ -184,6 +184,8 @@ async function buildRepoSnapshot(ref: RunRef): Promise<WorldSnapshot | null> {
       // The task's own settings (WorkSettings) win over the repo's the same way.
       ...prSettings,
       autoResume: row.autoResume ?? repoConfig?.autoResume ?? false,
+      draftGatedReview: repoConfig?.draftGatedReview ?? false,
+      maxAutoRereviews: repoConfig?.maxAutoRereviews ?? 3,
       offPeakOnly: repoConfig?.offPeakOnly ?? false,
       offPeakActive: offPeak.isOffPeak,
       hasReviewSubtask,
@@ -427,7 +429,7 @@ async function loadPrStatus(run: Run, userId: string | null): Promise<PrStatus |
     state: prData.merged ? "merged" : prData.state,
     merged: !!prData.merged,
     mergeable: prData.mergeable ?? null,
-    draft: !!prData.draft,
+    draft: prData.draft,
     checksStatus,
     targetMismatch:
       platform.type === "github" &&
@@ -532,6 +534,8 @@ async function loadRepoSettings(repoUrl: string, workspaceId: string | null) {
       offPeakOnly: repos.offPeakOnly,
       maxConcurrentTasks: repos.maxConcurrentTasks,
       maxAutoResumes: repos.maxAutoResumes,
+      draftGatedReview: repos.draftGatedReview,
+      maxAutoRereviews: repos.maxAutoRereviews,
     })
     .from(repos)
     .where(and(inWorkspace, hasName));
@@ -555,6 +559,8 @@ async function loadRepoSettings(repoUrl: string, workspaceId: string | null) {
     offPeakOnly: row?.offPeakOnly ?? false,
     maxConcurrentTasks: row?.maxConcurrentTasks ?? 2,
     maxAutoResumes: row?.maxAutoResumes ?? null,
+    draftGatedReview: row?.draftGatedReview ?? false,
+    maxAutoRereviews: row?.maxAutoRereviews ?? null,
   };
 }
 
@@ -715,7 +721,7 @@ async function buildPrReviewSnapshot(ref: RunRef): Promise<WorldSnapshot | null>
   if (!row) return null;
 
   const repoConfig = await loadRepoSettings(row.repoUrl, row.workspaceId ?? null);
-  const maxAutoRereviews = repoConfig?.maxAutoResumes ?? parseIntEnv("OPTIO_MAX_AUTO_RESUMES", 10);
+  const maxAutoRereviews = resolveMaxAutoRereviews(repoConfig);
 
   const run: Run = {
     kind: "pr-review",
@@ -769,6 +775,8 @@ async function buildPrReviewSnapshot(ref: RunRef): Promise<WorldSnapshot | null>
       offPeakActive: false,
       hasReviewSubtask: false,
       maxAutoResumes: maxAutoRereviews,
+      draftGatedReview: repoConfig?.draftGatedReview ?? false,
+      maxAutoRereviews,
       recentAutoResumeCount: recentAutoRereviewCount,
     },
     readErrors,
@@ -873,23 +881,6 @@ async function loadPrStatusForReview(row: typeof prReviews.$inferSelect): Promis
     latestReviewComments: reviewResult.comments || null,
     headSha: prData.headSha ?? null,
   };
-}
-
-async function countRecentAutoRereviews(prReviewId: string): Promise<number> {
-  const [{ count }] = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(prReviewEvents)
-    .where(
-      sql`${prReviewEvents.prReviewId} = ${prReviewId}
-        AND ${prReviewEvents.trigger} LIKE 'auto_rereview_%'
-        AND ${prReviewEvents.createdAt} > COALESCE(
-          (SELECT MAX(e2.created_at) FROM pr_review_events e2
-           WHERE e2.pr_review_id = ${prReviewId}
-           AND e2.trigger IN ('user_rereview', 'user_submit', 'user_relaunch', 'user_cancel')),
-          '1970-01-01'::timestamptz
-        )`,
-    );
-  return Number(count);
 }
 
 // ── Persistent Agent snapshot ──────────────────────────────────────────────

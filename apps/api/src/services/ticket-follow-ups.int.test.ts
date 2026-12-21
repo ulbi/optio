@@ -13,8 +13,11 @@ import { jiraRoundTrip } from "@optio/ticket-providers";
 import { db } from "../db/client.js";
 import { tasks, ticketProviders, ticketWritebacks } from "../db/schema.js";
 import { getRedisClient } from "./event-bus.js";
+import { logger } from "../logger.js";
 import { storeSecret } from "./secret-service.js";
 import { taskQueue } from "../workers/task-worker.js";
+import * as taskService from "./task-service.js";
+import * as prDraftSync from "./pr-draft-sync.js";
 import { insertTask, insertWorkspace } from "../test-utils/integration/fixtures.js";
 import { insertSyncedTask } from "../test-utils/ticket-synced-task.js";
 import { startFakeJira, type FakeJira } from "../test-utils/fake-jira.js";
@@ -151,8 +154,18 @@ describe("a person's comment on the ticket", () => {
       },
     );
     const asked = jira.comment(key, "Please also return the version in /health");
+    const infoSpy = vi.spyOn(logger, "info");
 
     expect(await poll(p)).toBe(1);
+    expect(
+      infoSpy.mock.calls.some(
+        ([obj]) =>
+          obj &&
+          typeof obj === "object" &&
+          (obj as Record<string, unknown>).reasonCode === "draft_gate.skip" &&
+          (obj as Record<string, unknown>).taskId === task.id,
+      ),
+    ).toBe(true);
     expect(await stateOf(task.id)).toBe(TaskState.QUEUED);
     const [job] = await jobsOf(task.id);
     expect(job.data).toMatchObject({
@@ -195,6 +208,36 @@ describe("a person's comment on the ticket", () => {
     expect(await poll(p)).toBe(0);
     expect(issue.comments).toHaveLength(before);
     expect(await stateOf(task.id)).toBe(TaskState.PR_OPENED);
+  });
+
+  it("restores the PR ready when the follow-up transition fails after marking it draft", async () => {
+    vi.stubEnv("OPTIO_OUTBOUND_ALLOWED_HOSTS", "127.0.0.1");
+    vi.stubEnv("PUBLIC_URL", PUBLIC);
+    const p = await provider("any");
+    const { task, key } = await waitingWork(p);
+    jira.comment(key, "Please also add a /ready probe");
+    const restoreSpy = vi.spyOn(prDraftSync, "restorePrReadyIfWorkNotPending");
+    const transitionSpy = vi
+      .spyOn(taskService, "transitionTask")
+      .mockRejectedValueOnce(new Error("state race"));
+    try {
+      expect(await poll(p)).toBe(0);
+    } finally {
+      transitionSpy.mockRestore();
+    }
+
+    expect(restoreSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repoUrl: task.repoUrl,
+        workspaceId: task.workspaceId,
+        prUrl: MR,
+        prNumber: 7,
+        taskId: task.id,
+      }),
+    );
+    restoreSpy.mockRestore();
+    expect(await stateOf(task.id)).toBe(TaskState.PR_OPENED);
+    expect(await jobsOf(task.id)).toHaveLength(0);
   });
 
   it("leaves waiting work in its original workspace when the provider moves", async () => {

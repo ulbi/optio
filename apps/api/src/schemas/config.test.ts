@@ -93,6 +93,41 @@ describe("ManifestSchema", () => {
     });
     expect(result.success).toBe(false);
   });
+
+  it("accepts draftGatedReview and maxAutoRereviews in a Repo manifest", () => {
+    const repo = (spec: Record<string, unknown>) =>
+      ManifestSchema.safeParse({
+        apiVersion: "optio/v1",
+        kind: "Repo",
+        metadata: { name: "r" },
+        spec: { url: "https://github.com/a/b", ...spec },
+      });
+    expect(repo({ draftGatedReview: true }).success).toBe(true);
+    expect(repo({ draftGatedReview: false }).success).toBe(true);
+    expect(repo({ maxAutoRereviews: 3 }).success).toBe(true);
+    expect(repo({ maxAutoRereviews: 100 }).success).toBe(true);
+    expect(repo({ maxAutoRereviews: null }).success).toBe(true);
+    expect(repo({ draftGatedReview: true, maxAutoRereviews: 3 }).success).toBe(true);
+  });
+
+  it("refuses invalid draftGatedReview, out-of-range maxAutoRereviews, and unknown Repo keys", () => {
+    const bad = (spec: Record<string, unknown>) =>
+      expect(
+        ManifestSchema.safeParse({
+          apiVersion: "optio/v1",
+          kind: "Repo",
+          metadata: { name: "r" },
+          spec: { url: "https://github.com/a/b", ...spec },
+        }).success,
+      ).toBe(false);
+    bad({ draftGatedReview: "yes" });
+    bad({ maxAutoRereviews: 0 });
+    bad({ maxAutoRereviews: 101 });
+    bad({ maxAutoRereviews: 1.5 });
+    bad({ maxAutoRereviews: "3" });
+    bad({ draftGatedReviewMode: true });
+    bad({ maxAutoRereview: 3 });
+  });
 });
 
 describe("manifestJsonSchema", () => {

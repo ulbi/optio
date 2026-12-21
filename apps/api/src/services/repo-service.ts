@@ -55,6 +55,8 @@ export interface RepoRecord {
   reviewAgentType: string | null;
   reviewModel: string | null;
   maxAutoResumes: number | null;
+  draftGatedReview: boolean;
+  maxAutoRereviews: number | null;
   externalReviewMode: string;
   externalReviewFilters: {
     skipDrafts?: boolean;
@@ -181,6 +183,8 @@ export async function createRepo(data: {
   workspaceId?: string | null;
   /** The platform the person chose; a known host's own platform wins over it. */
   gitPlatform?: GitPlatformType;
+  draftGatedReview?: boolean;
+  maxAutoRereviews?: number | null;
 }): Promise<RepoRecord> {
   // Ensure repos always have a workspace assigned — prevents NULL workspace_id
   // rows which bypass the (repo_url, workspace_id) unique constraint
@@ -196,6 +200,8 @@ export async function createRepo(data: {
       fullName: data.fullName,
       defaultBranch: data.defaultBranch ?? "main",
       isPrivate: data.isPrivate ?? false,
+      draftGatedReview: data.draftGatedReview ?? false,
+      maxAutoRereviews: data.maxAutoRereviews ?? null,
       workspaceId,
     })
     .onConflictDoUpdate({
@@ -258,6 +264,8 @@ export async function updateRepo(
     testCommand?: string;
     reviewAgentType?: string | null;
     reviewModel?: string | null;
+    draftGatedReview?: boolean;
+    maxAutoRereviews?: number | null;
     externalReviewMode?: string;
     externalReviewFilters?: {
       skipDrafts?: boolean;

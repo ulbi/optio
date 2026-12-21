@@ -309,6 +309,8 @@ export interface WorldSnapshot {
      *  NEEDS_ATTENTION instead of returning resumeAgent. */
     maxAutoResumes: number;
     recentAutoResumeCount: number;
+    draftGatedReview?: boolean;
+    maxAutoRereviews?: number;
   };
   readErrors: WorldReadError[];
   /**

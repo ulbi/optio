@@ -49,6 +49,11 @@ import * as taskService from "./task-service.js";
 import { enqueueReconcile } from "./reconcile-queue.js";
 import { insertLog, resetRunAttempt, stopPreviousAttempt } from "./run-log-service.js";
 import { classifyGitHubFailure, type GitHubFailure } from "./git-platform/github.js";
+import {
+  markPrDraftBeforeWork,
+  restorePrReadyIfWorkNotPending,
+  type PrDraftTarget,
+} from "./pr-draft-sync.js";
 import { logger } from "../logger.js";
 
 /**
@@ -201,6 +206,35 @@ async function applyTransition(
   );
 }
 
+function repoDraftTarget(snapshot: WorldSnapshot, taskId?: string): PrDraftTarget | null {
+  if (snapshot.run.kind !== "repo") return null;
+  return {
+    repoUrl: snapshot.run.spec.repoUrl,
+    workspaceId: snapshot.run.spec.workspaceId,
+    prUrl: snapshot.run.status.prUrl,
+    prNumber: snapshot.run.status.prNumber,
+    taskId: taskId ?? snapshot.run.ref.id,
+    settings: { cautiousMode: snapshot.settings.cautiousMode === true },
+  };
+}
+
+async function markDraftBeforeRepoTransition(
+  snapshot: WorldSnapshot,
+  taskId?: string,
+): Promise<ExecuteOutcome | null> {
+  const target = repoDraftTarget(snapshot, taskId);
+  if (!target) return null;
+  try {
+    await markPrDraftBeforeWork(target);
+    return null;
+  } catch (err) {
+    const cooldown = await handleGithubWriteBlock(snapshot, err);
+    if (cooldown) return cooldown;
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "error", reason: msg, error: err };
+  }
+}
+
 async function applyRepoTransition(
   action: Extract<RepoAction, { kind: "transition" }>,
   snapshot: WorldSnapshot,
@@ -221,8 +255,15 @@ async function applyRepoTransition(
   if (action.clearControlIntent) {
     patch.controlIntent = null;
   }
+  let draftTarget: PrDraftTarget | null = null;
+  if (action.to === TaskState.NEEDS_ATTENTION || action.to === TaskState.QUEUED) {
+    draftTarget = repoDraftTarget(snapshot);
+    const draftError = await markDraftBeforeRepoTransition(snapshot);
+    if (draftError) return draftError;
+  }
   const casResult = await casUpdate("tasks", id, version, patch);
   if (casResult === "stale") {
+    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, id);
     return { status: "stale", reason: "cas_failed_pre_transition" };
   }
 
@@ -233,6 +274,7 @@ async function applyRepoTransition(
     await scheduleBackoffReconcile(snapshot.run.ref, patch.reconcileBackoffUntil);
     return { status: "applied", reason: `transition:${action.to}` };
   } catch (err) {
+    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, id);
     // StateRaceError means another worker won; treat as stale. So is an
     // invalid transition, a run the retention emptied included
     // (RunPrunedError, services/pruned-run.ts, whose message is its reason).
@@ -441,12 +483,7 @@ async function applyResumeAgent(
   // They take seconds to read: a task that moved on meanwhile (another pass
   // already resumed it) is stale, not resumed twice.
   const facts = await loadResumeFacts(snapshot, action.resumeReason);
-  // A CI resume records the failure it acts on in that same check, so one
-  // failure is resumed once: the resumed task is back in pr_opened as soon
-  // as its agent starts, the PR still failing until the agent pushes, and a
-  // row that still said "pending" would resume it again on every pass.
-  const consumed = action.resumeReason === "ci_failure" ? CI_FAILING : null;
-  if (!(await versionStillMatches("tasks", taskId, status.updatedAt, consumed))) {
+  if (!(await versionStillMatches("tasks", taskId, status.updatedAt))) {
     return { status: "stale", reason: "cas_failed_resume" };
   }
   const { prompt, trigger, jobSuffix, freshSession } = buildResumeContext(action.resumeReason, {
@@ -455,9 +492,21 @@ async function applyResumeAgent(
     ...facts,
   });
 
+  const draftTarget = repoDraftTarget(snapshot, taskId);
   // Two-step transition matches the existing pr-watcher behavior so the UI
   // briefly sees NEEDS_ATTENTION (signaling the auto-resume) before QUEUED.
   try {
+    const draftError = await markDraftBeforeRepoTransition(snapshot, taskId);
+    if (draftError) return draftError;
+    // A CI resume records the failure it acts on in that same check, so one
+    // failure is resumed once: the resumed task is back in pr_opened as soon
+    // as its agent starts, the PR still failing until the agent pushes, and a
+    // row that still said "pending" would resume it again on every pass.
+    const consumed = action.resumeReason === "ci_failure" ? CI_FAILING : null;
+    if (!(await versionStillMatches("tasks", taskId, status.updatedAt, consumed))) {
+      if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, taskId);
+      return { status: "stale", reason: "cas_failed_resume" };
+    }
     if (status.state !== TaskState.NEEDS_ATTENTION) {
       await taskService.transitionTask(
         taskId,
@@ -471,11 +520,12 @@ async function applyResumeAgent(
     // Nothing was resumed. If the row is still as this pass left it, the
     // failure goes back to unseen so the next pass acts on it; if a
     // transition did land (needs_attention), the row keeps saying why.
-    if (consumed) {
+    if (action.resumeReason === "ci_failure") {
       await versionStillMatches("tasks", taskId, status.updatedAt, {
         prChecksStatus: status.prChecksStatus,
       }).catch(() => false);
     }
+    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, taskId);
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("Invalid state transition") || msg.includes("StateRace")) {
       return { status: "stale", reason: msg };
@@ -810,6 +860,14 @@ async function applyRequeueRun(
     }
     case "pr-review": {
       if (!action.runId) return { status: "skipped", reason: "requeue_run_without_run" };
+      const { assertDraftGateForReview } = await import("./pr-review-service.js");
+      try {
+        await assertDraftGateForReview(run.ref.id, `requeue_${action.trigger}`);
+      } catch (err) {
+        const gateOutcome = await reviewGateOutcome(err);
+        if (gateOutcome) return gateOutcome;
+        throw err;
+      }
       if (!(await versionStillMatches("pr_reviews", run.ref.id, version))) {
         return { status: "stale", reason: "cas_failed_requeue_run" };
       }
@@ -1052,6 +1110,9 @@ async function reviewerStillAsksForChanges(
   if (snapshot.run.kind !== "repo" || snapshot.run.status.state !== TaskState.PR_OPENED) {
     return { status: "skipped", reason: "pr_changes_requested" };
   }
+  const draftTarget = repoDraftTarget(snapshot);
+  const draftError = await markDraftBeforeRepoTransition(snapshot);
+  if (draftError) return draftError;
   try {
     await taskService.transitionTask(
       snapshot.run.ref.id,
@@ -1061,6 +1122,7 @@ async function reviewerStillAsksForChanges(
     );
     return { status: "applied", reason: "auto_merge_changes_requested" };
   } catch (err) {
+    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, snapshot.run.ref.id);
     const msg = err instanceof Error ? err.message : String(err);
     return { status: "stale", reason: msg };
   }
@@ -1094,6 +1156,9 @@ async function autoMergeNotReady(
   const attempts = Number(await redis.get(key)) || 0;
   const label = mergeStatus ?? "not mergeable";
   if (attempts >= MR_NOT_READY_MAX_ATTEMPTS || mergeStatusNeedsPerson(mergeStatus)) {
+    const draftTarget = repoDraftTarget(snapshot);
+    const draftError = await markDraftBeforeRepoTransition(snapshot);
+    if (draftError) return draftError;
     try {
       await taskService.transitionTask(
         run.ref.id,
@@ -1103,6 +1168,7 @@ async function autoMergeNotReady(
       );
       return { status: "applied", reason: "auto_merge_not_ready_needs_attention" };
     } catch (err) {
+      if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, run.ref.id);
       const msg = err instanceof Error ? err.message : String(err);
       return { status: "stale", reason: msg };
     }
@@ -1231,9 +1297,19 @@ async function applyLaunchReviewRun(
     });
     return { status: "applied", reason: `launch_${action.runKind}` };
   } catch (err) {
+    const gateOutcome = await reviewGateOutcome(err);
+    if (gateOutcome) return gateOutcome;
     const msg = err instanceof Error ? err.message : String(err);
     return { status: "error", reason: msg, error: err };
   }
+}
+
+async function reviewGateOutcome(err: unknown): Promise<ExecuteOutcome | null> {
+  const { ReviewGateError } = await import("./pr-review-service.js");
+  if (err instanceof ReviewGateError && !err.transient) {
+    return { status: "skipped", reason: `review_gate:${err.reasonCode}` };
+  }
+  return null;
 }
 
 async function applySubmitReview(snapshot: WorldSnapshot): Promise<ExecuteOutcome> {
@@ -1243,9 +1319,11 @@ async function applySubmitReview(snapshot: WorldSnapshot): Promise<ExecuteOutcom
   const prReviewId = snapshot.run.ref.id;
   const { submitReview } = await import("./pr-review-service.js");
   try {
-    await submitReview(prReviewId);
+    await submitReview(prReviewId, undefined, "auto_submit");
     return { status: "applied", reason: "auto_submitted" };
   } catch (err) {
+    const gateOutcome = await reviewGateOutcome(err);
+    if (gateOutcome) return gateOutcome;
     const cooldown = await handleGithubWriteBlock(snapshot, err);
     if (cooldown) return cooldown;
     const msg = err instanceof Error ? err.message : String(err);

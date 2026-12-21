@@ -33,6 +33,20 @@ const createReviewSchema = z
   })
   .describe("Body for launching a PR review");
 
+const gateErrorResponseSchema = z
+  .object({
+    error: z.string(),
+    reasonCode: z.string(),
+  })
+  .describe("A review gate rejected the action");
+
+function gateResponse(err: unknown): { error: string; reasonCode: string } | null {
+  if (err instanceof prReviewService.ReviewGateError) {
+    return { error: err.message, reasonCode: err.reasonCode };
+  }
+  return null;
+}
+
 const updateReviewSchema = z
   .object({
     summary: z.string().nullable().optional().describe("Top-level review summary"),
@@ -239,7 +253,12 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
           "initial review run. Requires `member` role.",
         tags: ["Reviews & PRs"],
         body: createReviewSchema,
-        response: { 201: GenericResultSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema },
+        response: {
+          201: GenericResultSchema,
+          400: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          409: gateErrorResponseSchema,
+        },
       },
     },
     async (req, reply) => {
@@ -263,6 +282,15 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
         }).catch(() => {});
         reply.status(201).send(result);
       } catch (err: unknown) {
+        const gate = gateResponse(err);
+        if (gate) {
+          logger.warn(
+            { err, prUrl: req.body.prUrl, reasonCode: gate.reasonCode },
+            "PR review launch rejected by gate",
+          );
+          reply.status(409).send(gate);
+          return;
+        }
         logger.warn({ err, prUrl: req.body.prUrl }, "Failed to launch PR review");
         reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }
@@ -355,6 +383,7 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
           200: GenericResultSchema,
           400: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          409: gateErrorResponseSchema,
         },
       },
     },
@@ -364,6 +393,15 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
         const result = await prReviewService.submitReview(req.params.id, req.user?.id);
         reply.send(result);
       } catch (err: unknown) {
+        const gate = gateResponse(err);
+        if (gate) {
+          logger.warn(
+            { err, prReviewId: req.params.id, reasonCode: gate.reasonCode },
+            "PR review submit rejected by gate",
+          );
+          reply.status(409).send(gate);
+          return;
+        }
         logger.warn({ err, prReviewId: req.params.id }, "Failed to submit PR review");
         reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }
@@ -380,7 +418,12 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
         summary: "Launch a fresh review run on the same PR",
         tags: ["Reviews & PRs"],
         params: IdParamsSchema,
-        response: { 201: GenericResultSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema },
+        response: {
+          201: GenericResultSchema,
+          400: ErrorResponseSchema,
+          404: ErrorResponseSchema,
+          409: gateErrorResponseSchema,
+        },
       },
     },
     async (req, reply) => {
@@ -389,6 +432,15 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
         const result = await prReviewService.reReview(req.params.id, req.user?.id);
         reply.status(201).send(result);
       } catch (err: unknown) {
+        const gate = gateResponse(err);
+        if (gate) {
+          logger.warn(
+            { err, prReviewId: req.params.id, reasonCode: gate.reasonCode },
+            "PR review re-review rejected by gate",
+          );
+          reply.status(409).send(gate);
+          return;
+        }
         logger.warn({ err, prReviewId: req.params.id }, "Failed to re-review PR");
         reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }

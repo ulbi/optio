@@ -264,6 +264,33 @@ describe("POST /api/repos", () => {
     );
   });
 
+  it("accepts draftGatedReview and maxAutoRereviews on create", async () => {
+    mockGetRepoByUrl.mockResolvedValue(null);
+    mockCreateRepo.mockResolvedValue({
+      ...mockRepoData,
+      draftGatedReview: true,
+      maxAutoRereviews: 5,
+    });
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/repos",
+      payload: {
+        repoUrl: "https://github.com/org/repo",
+        fullName: "org/repo",
+        draftGatedReview: true,
+        maxAutoRereviews: 5,
+      },
+    });
+
+    expect(res.statusCode).toBe(201);
+    expect(mockCreateRepo).toHaveBeenCalledWith(
+      expect.objectContaining({ draftGatedReview: true, maxAutoRereviews: 5 }),
+    );
+    expect(res.json().repo.draftGatedReview).toBe(true);
+    expect(res.json().repo.maxAutoRereviews).toBe(5);
+  });
+
   it("passes the chosen platform for a host it cannot tell from the URL", async () => {
     mockGetRepoByUrl.mockResolvedValue(null);
     mockCreateRepo.mockResolvedValue({ ...mockRepoData, gitPlatform: "gitlab" });
@@ -428,6 +455,72 @@ describe("PATCH /api/repos/:id", () => {
       "repo-1",
       expect.objectContaining({ imagePreset: "node" }),
     );
+  });
+
+  it("accepts draftGatedReview and maxAutoRereviews and returns them", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    mockUpdateRepo.mockResolvedValue({
+      ...mockRepoData,
+      draftGatedReview: true,
+      maxAutoRereviews: 5,
+    });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { draftGatedReview: true, maxAutoRereviews: 5 },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(mockUpdateRepo).toHaveBeenCalledWith("repo-1", {
+      draftGatedReview: true,
+      maxAutoRereviews: 5,
+    });
+    expect(res.json().repo.draftGatedReview).toBe(true);
+    expect(res.json().repo.maxAutoRereviews).toBe(5);
+  });
+
+  it("clears maxAutoRereviews with null and accepts false for draftGatedReview", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    mockUpdateRepo.mockResolvedValue({
+      ...mockRepoData,
+      draftGatedReview: false,
+      maxAutoRereviews: null,
+    });
+
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { draftGatedReview: false, maxAutoRereviews: null },
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    expect(mockUpdateRepo).toHaveBeenCalledWith("repo-1", {
+      draftGatedReview: false,
+      maxAutoRereviews: null,
+    });
+    expect(res.json().repo.maxAutoRereviews).toBeNull();
+  });
+
+  it.each([{ maxAutoRereviews: 0 }, { maxAutoRereviews: 101 }, { maxAutoRereviews: 1.5 }])(
+    "rejects out-of-range maxAutoRereviews %#",
+    async (payload) => {
+      mockGetRepo.mockResolvedValue(mockRepoData);
+      const res = await app.inject({ method: "PATCH", url: "/api/repos/repo-1", payload });
+      expect(res.statusCode).toBe(400);
+      expect(mockUpdateRepo).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a non-boolean draftGatedReview", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { draftGatedReview: "yes" },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateRepo).not.toHaveBeenCalled();
   });
 
   it("returns 404 for nonexistent repo", async () => {

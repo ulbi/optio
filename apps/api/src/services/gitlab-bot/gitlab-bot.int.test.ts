@@ -32,6 +32,8 @@ import * as taskService from "../task-service.js";
 import { transitionTask } from "../task-service.js";
 import { findPerson } from "../person-lookup.js";
 import { getRedisClient } from "../event-bus.js";
+import { logger } from "../../logger.js";
+import * as prDraftSync from "../pr-draft-sync.js";
 import { insertRepo, insertTask, insertWorkspace } from "../../test-utils/integration/fixtures.js";
 import { fakeGitLab, type FakeGitLab } from "../../test-utils/fake-gitlab-bot.js";
 import { setOutboundDefaults } from "../../utils/outbound-url.js";
@@ -664,9 +666,19 @@ describe("a comment on a merge request Optio opened", () => {
       createdBy: alice.userId,
       sessionId: "sess-1",
     });
+    const infoSpy = vi.spyOn(logger, "info");
     const payload = mrNote(alice, "@optio-bot please rename `greet` to `hello`", { iid: 12 });
     await deliver(payload);
 
+    expect(
+      infoSpy.mock.calls.some(
+        ([obj]) =>
+          obj &&
+          typeof obj === "object" &&
+          (obj as Record<string, unknown>).reasonCode === "draft_gate.skip" &&
+          (obj as Record<string, unknown>).taskId === task.id,
+      ),
+    ).toBe(true);
     expect(gl.awards[0]).toMatchObject({ noteable: "merge_requests", iid: 12, name: "eyes" });
     const [fresh] = await db.select().from(tasks).where(eq(tasks.id, task.id));
     expect(fresh.state).toBe("queued");
@@ -696,6 +708,44 @@ describe("a comment on a merge request Optio opened", () => {
     expect(lastNote().body).toBe(
       `@alice Done: I pushed the changes to this merge request (${PUBLIC}/work/${task.id}).`,
     );
+  });
+
+  it("restores the PR ready when the resume transition fails after marking it draft", async () => {
+    const task = await insertTask({
+      workspaceId,
+      repoUrl: PROJECT_URL,
+      state: "pr_opened",
+      prUrl: `${PROJECT_URL}/-/merge_requests/19`,
+      prNumber: 19,
+      ownerUserId: alice.userId,
+      createdBy: alice.userId,
+      sessionId: "sess-1",
+    });
+    const restoreSpy = vi.spyOn(prDraftSync, "restorePrReadyIfWorkNotPending");
+    const transitionSpy = vi
+      .spyOn(taskService, "transitionTask")
+      .mockRejectedValueOnce(
+        new taskService.StateRaceError(TaskState.PR_OPENED, TaskState.QUEUED, TaskState.RUNNING),
+      );
+    try {
+      await deliver(mrNote(alice, "@optio-bot please rename `greet` to `hello`", { iid: 19 }));
+    } finally {
+      transitionSpy.mockRestore();
+    }
+
+    expect(restoreSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repoUrl: PROJECT_URL,
+        workspaceId,
+        prUrl: `${PROJECT_URL}/-/merge_requests/19`,
+        prNumber: 19,
+        taskId: task.id,
+      }),
+    );
+    restoreSpy.mockRestore();
+    const [fresh] = await db.select().from(tasks).where(eq(tasks.id, task.id));
+    expect(fresh.state).toBe("pr_opened");
+    expect(await queuedJob(task.id)).toBeUndefined();
   });
 
   it("resumes once when two comments arrive together", async () => {

@@ -208,6 +208,13 @@ export class CodeCommitPlatform implements GitPlatform {
 
   // ── PR writes ─────────────────────────────────────────────────────────────
 
+  async setPullRequestDraft(ri: RepoIdentifier, number: number, draft: boolean): Promise<void> {
+    logger.info(
+      { platform: "codecommit", repo: ri.repo, prNumber: number, draft },
+      "setPullRequestDraft not supported, no-op",
+    );
+  }
+
   async mergePullRequest(
     ri: RepoIdentifier,
     prNumber: number,

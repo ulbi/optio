@@ -120,7 +120,7 @@ Implements task {{TASK_ID}}
 
 {{MR_FOOTER}}{{/if}}
 OPTIO_PR_EOF
-)"{{/if}}{{#if DRAFT_PR}} --draft{{/if}}
+)"{{/if}}{{#if DRAFT_PR}} --draft{{else}}{{#if DRAFT_UNTIL_READY}} --draft{{/if}}{{/if}}
    \`\`\`
 {{/if}}{{/if}}
 
@@ -131,7 +131,9 @@ OPTIO_PR_EOF
 {{/if}}
 {{#if DRAFT_PR}}
     This PR is opened as a draft. A human will review and mark it ready for merge.
-{{/if}}
+{{else}}{{#if DRAFT_UNTIL_READY}}
+    This PR is opened as a draft. The orchestrator marks it ready for review after the task completes.
+{{/if}}{{/if}}
 
 ## Important
 

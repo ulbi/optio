@@ -1323,6 +1323,13 @@ describe("GitLabPlatform", () => {
       expect(url).not.toContain("search=");
     });
   });
+
+  describe("setPullRequestDraft", () => {
+    it("is a no-op that makes no request", async () => {
+      await expect(platform.setPullRequestDraft(ri, 42, true)).resolves.toBeUndefined();
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
 });
 
 it.each(["getPullRequest", "createLabel"] as const)(

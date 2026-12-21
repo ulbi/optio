@@ -23,6 +23,7 @@ import { logger } from "../logger.js";
 import { enqueueWebhookEvent } from "../workers/webhook-worker.js";
 import type { WebhookEvent } from "./webhook-service.js";
 import { recordStateTransition } from "../telemetry/metrics.js";
+import { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } from "./pr-draft-sync.js";
 import { emitStateTransitionLog } from "../telemetry/logs.js";
 
 /**
@@ -888,77 +889,92 @@ export async function forceRedoTask(id: string) {
   // Redo runs the prompt again: one the run retention removed would run nothing.
   if (isPromptPruned(task)) throw new RunPrunedError(task.state as TaskState);
 
-  // A local task's previous attempt may still be running in its terminal.
-  if (task.localTerminalId) {
-    const terminalId = task.localTerminalId;
-    import("./local-run-service.js")
-      .then(({ killLinkedTerminal }) => killLinkedTerminal(terminalId, "force_redo"))
-      .catch((err) => logger.warn({ err, taskId: id }, "Failed to kill local terminal for redo"));
-  }
+  const draftTarget = {
+    repoUrl: task.repoUrl,
+    workspaceId: task.workspaceId,
+    prUrl: task.prUrl,
+    prNumber: task.prNumber,
+    taskId: task.id,
+    settings: task.settings,
+  };
+  await markPrDraftBeforeWork(draftTarget);
 
-  // Clear all execution data and reset to queued — a new attempt, its last
-  // one's logs gone with it, in one transaction (a log batch of the last
-  // attempt either commits before and is deleted, or finds its hold gone
-  // and rolls back). The last attempt's agent stops once this commits.
-  const fromState = task.state as TaskState;
-  const { previous } = await db.transaction(async (tx) => {
-    const reset = await runLogService.resetRunAttempt(
-      tx,
-      { kind: "work-run", id },
-      async (fresh) => {
-        const redone = await tx
-          .update(tasks)
-          .set({
-            state: TaskState.QUEUED,
-            sessionId: null,
-            containerId: null,
-            localTerminalId: null,
-            prUrl: null,
-            prNumber: null,
-            prState: null,
-            prChecksStatus: null,
-            prReviewStatus: null,
-            prReviewComments: null,
-            resultSummary: null,
-            costUsd: null,
-            errorMessage: null,
-            startedAt: null,
-            completedAt: null,
-            ...fresh,
-            updatedAt: new Date(),
-          })
-          .where(and(eq(tasks.id, id), notPruned))
-          .returning({ id: tasks.id });
-        // The run retention cleared the prompt since we read it: roll back.
-        if (redone.length === 0) throw new RunPrunedError(fromState);
-        return true;
-      },
-    );
+  try {
+    // A local task's previous attempt may still be running in its terminal.
+    if (task.localTerminalId) {
+      const terminalId = task.localTerminalId;
+      import("./local-run-service.js")
+        .then(({ killLinkedTerminal }) => killLinkedTerminal(terminalId, "force_redo"))
+        .catch((err) => logger.warn({ err, taskId: id }, "Failed to kill local terminal for redo"));
+    }
 
-    // Delete all logs
-    await tx.delete(taskLogs).where(eq(taskLogs.taskId, id));
+    // Clear all execution data and reset to queued — a new attempt, its last
+    // one's logs gone with it, in one transaction (a log batch of the last
+    // attempt either commits before and is deleted, or finds its hold gone
+    // and rolls back). The last attempt's agent stops once this commits.
+    const fromState = task.state as TaskState;
+    const { previous } = await db.transaction(async (tx) => {
+      const reset = await runLogService.resetRunAttempt(
+        tx,
+        { kind: "work-run", id },
+        async (fresh) => {
+          const redone = await tx
+            .update(tasks)
+            .set({
+              state: TaskState.QUEUED,
+              sessionId: null,
+              containerId: null,
+              localTerminalId: null,
+              prUrl: null,
+              prNumber: null,
+              prState: null,
+              prChecksStatus: null,
+              prReviewStatus: null,
+              prReviewComments: null,
+              resultSummary: null,
+              costUsd: null,
+              errorMessage: null,
+              startedAt: null,
+              completedAt: null,
+              ...fresh,
+              updatedAt: new Date(),
+            })
+            .where(and(eq(tasks.id, id), notPruned))
+            .returning({ id: tasks.id });
+          // The run retention cleared the prompt since we read it: roll back.
+          if (redone.length === 0) throw new RunPrunedError(fromState);
+          return true;
+        },
+      );
 
-    // Record the force-redo event (keep event history for audit)
-    await tx.insert(taskEvents).values({
+      // Delete all logs
+      await tx.delete(taskLogs).where(eq(taskLogs.taskId, id));
+
+      // Record the force-redo event (keep event history for audit)
+      await tx.insert(taskEvents).values({
+        taskId: id,
+        fromState,
+        toState: TaskState.QUEUED,
+        trigger: "force_redo",
+        message: `Force redo from ${fromState}`,
+      });
+      return reset;
+    });
+    runLogService.stopPreviousAttempt(previous);
+
+    await publishEvent({
+      type: "task:state_changed",
       taskId: id,
       fromState,
       toState: TaskState.QUEUED,
-      trigger: "force_redo",
-      message: `Force redo from ${fromState}`,
+      timestamp: new Date().toISOString(),
     });
-    return reset;
-  });
-  runLogService.stopPreviousAttempt(previous);
 
-  await publishEvent({
-    type: "task:state_changed",
-    taskId: id,
-    fromState,
-    toState: TaskState.QUEUED,
-    timestamp: new Date().toISOString(),
-  });
-
-  return await getTask(id);
+    return await getTask(id);
+  } catch (err) {
+    await restorePrReadyIfWorkNotPending(draftTarget);
+    throw err;
+  }
 }
 
 /**

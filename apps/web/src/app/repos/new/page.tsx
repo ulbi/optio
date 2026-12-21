@@ -116,6 +116,8 @@ export default function NewRepoPage() {
   const [autoMerge, setAutoMerge] = useState(false);
   // "Merge automatically?" accepted (when the deployment asks for it).
   const [autoMergeConfirmed, setAutoMergeConfirmed] = useState(false);
+  const [draftGatedReview, setDraftGatedReview] = useState(false);
+  const [maxAutoRereviews, setMaxAutoRereviews] = useState("");
 
   // Creating
   const [creating, setCreating] = useState(false);
@@ -184,6 +186,8 @@ export default function NewRepoPage() {
         autoResume,
         autoMerge,
         ...(autoMerge && autoMergeConfirmed ? { autoMergeConfirmed: true } : {}),
+        draftGatedReview,
+        maxAutoRereviews: maxAutoRereviews.trim() === "" ? null : Number(maxAutoRereviews),
       });
 
       toast.success(`${fullName} added successfully`);
@@ -352,6 +356,10 @@ export default function NewRepoPage() {
                 setAutoMerge(on);
                 setAutoMergeConfirmed(confirmed);
               }}
+              draftGatedReview={draftGatedReview}
+              setDraftGatedReview={setDraftGatedReview}
+              maxAutoRereviews={maxAutoRereviews}
+              setMaxAutoRereviews={setMaxAutoRereviews}
               inputClass={inputClass}
             />
           )}
@@ -698,6 +706,10 @@ function ReviewStep({
   setAutoResume,
   autoMerge,
   setAutoMerge,
+  draftGatedReview,
+  setDraftGatedReview,
+  maxAutoRereviews,
+  setMaxAutoRereviews,
   inputClass,
 }: {
   reviewEnabled: boolean;
@@ -714,6 +726,10 @@ function ReviewStep({
   setAutoResume: (v: boolean) => void;
   autoMerge: boolean;
   setAutoMerge: (on: boolean, confirmed: boolean) => void;
+  draftGatedReview: boolean;
+  setDraftGatedReview: (v: boolean) => void;
+  maxAutoRereviews: string;
+  setMaxAutoRereviews: (v: string) => void;
   inputClass: string;
 }) {
   const mergeConfirm = useAutoMergeConfirm(setAutoMerge);
@@ -815,6 +831,39 @@ function ReviewStep({
           <span className="text-sm">Auto-merge PR when checks pass and review completes</span>
         </label>
         {mergeConfirm.dialog}
+      </div>
+
+      <div className="space-y-3">
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={draftGatedReview}
+            onChange={(e) => setDraftGatedReview(e.target.checked)}
+            className="w-4 h-4 rounded"
+          />
+          <div>
+            <span className="text-sm">Review only when ready for review</span>
+            <p className="text-[10px] text-text-muted/60 mt-0.5">
+              Reviews start only for PRs that are ready for review, not drafts. GitHub only.
+            </p>
+          </div>
+        </label>
+        <div>
+          <label htmlFor="new-max-auto-rereviews" className="block text-xs text-text-muted mb-1">
+            Auto re-reviews per PR
+          </label>
+          <input
+            id="new-max-auto-rereviews"
+            type="number"
+            min={1}
+            max={100}
+            value={maxAutoRereviews}
+            onChange={(e) => setMaxAutoRereviews(e.target.value)}
+            placeholder="3"
+            className={inputClass}
+          />
+          <p className="text-[10px] text-text-muted/60 mt-1">Leave empty for the default of 3.</p>
+        </div>
       </div>
     </SectionCard>
   );

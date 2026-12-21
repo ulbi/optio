@@ -181,6 +181,79 @@ describe("DEFAULT_PROMPT_TEMPLATE", () => {
     expect(result).not.toContain("--draft");
     expect(result).not.toContain("opened as a draft");
   });
+
+  it("opens the PR as draft and tells the orchestrator's ready flip when DRAFT_UNTIL_READY is true", () => {
+    const result = renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, {
+      TASK_FILE: ".optio/task.md",
+      BRANCH_NAME: "optio/task-abc",
+      TASK_ID: "abc-123",
+      TASK_TITLE: "Fix login bug",
+      REPO_NAME: "org/repo",
+      AUTO_MERGE: "false",
+      ISSUE_NUMBER: "",
+      DRAFT_UNTIL_READY: "true",
+    });
+    expect(result.split("\n")).toContain(')" --draft');
+    expect(result).toContain("ready for review after the task completes");
+    expect(result).not.toContain("A human will review and mark it ready for merge.");
+  });
+
+  it("keeps the DRAFT_PR and DRAFT_UNTIL_READY hints mutually exclusive when both are true", () => {
+    const result = renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, {
+      TASK_FILE: ".optio/task.md",
+      BRANCH_NAME: "optio/task-abc",
+      TASK_ID: "abc-123",
+      TASK_TITLE: "Fix login bug",
+      REPO_NAME: "org/repo",
+      AUTO_MERGE: "false",
+      ISSUE_NUMBER: "",
+      DRAFT_PR: "true",
+      DRAFT_UNTIL_READY: "true",
+    });
+    const closingLines = result.split("\n").filter((l) => l.startsWith(')"'));
+    expect(closingLines.filter((l) => l === ')" --draft')).toHaveLength(1);
+    const draftHint = result.includes("A human will review and mark it ready for merge.");
+    const readyHint = result.includes("ready for review after the task completes");
+    expect(draftHint !== readyHint).toBe(true);
+    expect(draftHint).toBe(true);
+  });
+
+  it("renders byte-identically whether DRAFT_UNTIL_READY is unset, empty or false", () => {
+    const base = {
+      TASK_FILE: ".optio/task.md",
+      BRANCH_NAME: "optio/task-abc",
+      TASK_ID: "abc-123",
+      TASK_TITLE: "Fix login bug",
+      REPO_NAME: "org/repo",
+      AUTO_MERGE: "false",
+      ISSUE_NUMBER: "",
+    };
+    const unset = renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, base);
+    expect(renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, { ...base, DRAFT_UNTIL_READY: "" })).toBe(
+      unset,
+    );
+    expect(
+      renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, { ...base, DRAFT_UNTIL_READY: "false" }),
+    ).toBe(unset);
+    expect(unset).not.toContain("--draft");
+    expect(unset).not.toContain("ready for review after the task completes");
+  });
+
+  it("leaves the GitLab merge request command without draft when DRAFT_UNTIL_READY is true", () => {
+    const result = renderPromptTemplate(DEFAULT_PROMPT_TEMPLATE, {
+      TASK_FILE: ".optio/task.md",
+      BRANCH_NAME: "optio/task-abc",
+      TASK_ID: "abc-123",
+      TASK_TITLE: "Fix login bug",
+      REPO_NAME: "org/repo",
+      AUTO_MERGE: "false",
+      ISSUE_NUMBER: "",
+      GIT_PLATFORM_GITLAB: "true",
+      DRAFT_UNTIL_READY: "true",
+    });
+    const mrLine = result.split("\n").find((l) => l.includes("glab mr create"))!;
+    expect(mrLine).not.toContain("--draft");
+  });
 });
 
 describe("PLANNING_MODE in DEFAULT_PROMPT_TEMPLATE", () => {

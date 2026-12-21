@@ -54,6 +54,8 @@ const createRepoSchema = z
         "The repository's git platform, for a host Optio cannot tell from the URL " +
           "(a self-hosted GitLab). A known host's own platform wins.",
       ),
+    draftGatedReview: z.boolean().optional(),
+    maxAutoRereviews: z.number().int().min(1).max(100).nullable().optional(),
   })
   .describe("Body for adding a repository to Optio");
 
@@ -168,6 +170,8 @@ const updateRepoSchema = z
       .optional(),
     externalReviewWaitForCi: z.boolean().optional(),
     maxAutoResumes: z.number().int().min(1).max(100).nullable().optional(),
+    draftGatedReview: z.boolean().optional(),
+    maxAutoRereviews: z.number().int().min(1).max(100).nullable().optional(),
     slackWebhookUrl: z
       .string()
       .url()

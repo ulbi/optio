@@ -429,6 +429,121 @@ describe("GitHubPlatform", () => {
     });
   });
 
+  describe("setPullRequestDraft", () => {
+    const openPr = (draft: boolean) => ({
+      number: 42,
+      state: "open",
+      merged: false,
+      draft,
+      node_id: "PR_node42",
+      html_url: "https://github.com/acme/widgets/pull/42",
+    });
+
+    it("converts a ready PR to draft via convertPullRequestToDraft", async () => {
+      mockJsonResponse(openPr(false));
+      mockJsonResponse({
+        data: { convertPullRequestToDraft: { pullRequest: { id: "PR_node42", isDraft: true } } },
+      });
+
+      await platform.setPullRequestDraft(ri, 42, true);
+
+      expect(mockFetch.mock.calls[0][0]).toBe("https://api.github.com/repos/acme/widgets/pulls/42");
+      const [url, init] = mockFetch.mock.calls[1];
+      expect(url).toBe("https://api.github.com/graphql");
+      expect(init.method).toBe("POST");
+      const body = JSON.parse(init.body);
+      expect(body.query).toContain("convertPullRequestToDraft");
+      expect(body.variables).toEqual({ input: { pullRequestId: "PR_node42" } });
+    });
+
+    it("marks a draft PR ready via markPullRequestReadyForReview", async () => {
+      mockJsonResponse(openPr(true));
+      mockJsonResponse({
+        data: {
+          markPullRequestReadyForReview: { pullRequest: { id: "PR_node42", isDraft: false } },
+        },
+      });
+
+      await platform.setPullRequestDraft(ri, 42, false);
+
+      const [url, init] = mockFetch.mock.calls[1];
+      expect(url).toBe("https://api.github.com/graphql");
+      const body = JSON.parse(init.body);
+      expect(body.query).toContain("markPullRequestReadyForReview");
+      expect(body.variables).toEqual({ input: { pullRequestId: "PR_node42" } });
+    });
+
+    it("does nothing when the target state is already set", async () => {
+      mockJsonResponse(openPr(true));
+      await platform.setPullRequestDraft(ri, 42, true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      mockFetch.mockReset();
+      mockJsonResponse(openPr(false));
+      await platform.setPullRequestDraft(ri, 42, false);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("is a no-op for a merged or closed PR", async () => {
+      mockJsonResponse({ ...openPr(false), state: "closed", merged: true });
+      await platform.setPullRequestDraft(ri, 42, true);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      mockFetch.mockReset();
+      mockJsonResponse({ ...openPr(true), state: "closed", merged: false });
+      await platform.setPullRequestDraft(ri, 42, false);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("passes GraphQL errors through", async () => {
+      mockJsonResponse(openPr(false));
+      mockJsonResponse({ errors: [{ message: "Pull request is already a draft" }] });
+      await expect(platform.setPullRequestDraft(ri, 42, true)).rejects.toThrow(/already a draft/);
+    });
+
+    it("treats a response without a boolean draft field as unknown, not ready", async () => {
+      const { draft: _omit, ...noDraft } = openPr(true);
+      mockJsonResponse(noDraft);
+      mockJsonResponse({
+        data: {
+          markPullRequestReadyForReview: { pullRequest: { id: "PR_node42", isDraft: false } },
+        },
+      });
+
+      await platform.setPullRequestDraft(ri, 42, false);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("leaves draft undefined when the API response omits it", async () => {
+      const { draft: _omit, ...noDraft } = openPr(false);
+      mockJsonResponse(noDraft);
+      mockJsonResponse({
+        data: {
+          markPullRequestReadyForReview: { pullRequest: { id: "PR_node42", isDraft: false } },
+        },
+      });
+
+      const pr = await platform.getPullRequest(ri, 42);
+      expect(pr.draft).toBeUndefined();
+    });
+
+    it("passes transient HTTP failures through", async () => {
+      mockJsonResponse({ message: "Server Error" }, false, 500);
+      await expect(platform.setPullRequestDraft(ri, 42, true)).rejects.toMatchObject({
+        name: "GitHubApiError",
+        status: 500,
+      });
+
+      mockFetch.mockReset();
+      mockJsonResponse(openPr(false));
+      mockJsonResponse({ message: "Bad Gateway" }, false, 502);
+      await expect(platform.setPullRequestDraft(ri, 42, true)).rejects.toMatchObject({
+        name: "GitHubApiError",
+        status: 502,
+      });
+    });
+  });
+
   describe("submitReview", () => {
     it("submits review with inline comments", async () => {
       mockJsonResponse({ html_url: "https://github.com/acme/widgets/pull/42#pullrequestreview-1" });

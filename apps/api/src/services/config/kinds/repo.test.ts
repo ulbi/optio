@@ -40,4 +40,29 @@ describe("kind: Repo — the deployment's git platforms (OPTIO_GIT_PLATFORMS)", 
     );
     expect(github.url).toBe("https://github.com/acme/widgets");
   });
+
+  it("carries draftGatedReview and maxAutoRereviews into the desired settings", async () => {
+    const desired = await repoHandler.desire(
+      manifest({ draftGatedReview: true, maxAutoRereviews: 4 }),
+      {} as never,
+    );
+    expect(desired.settings).toMatchObject({ draftGatedReview: true, maxAutoRereviews: 4 });
+  });
+
+  it("exports draftGatedReview and maxAutoRereviews from a repo row", async () => {
+    const exported = await repoHandler.export(
+      {
+        repoUrl: "https://github.com/acme/widgets",
+        fullName: "acme/widgets",
+        draftGatedReview: true,
+        maxAutoRereviews: 4,
+      } as never,
+      {} as never,
+    );
+    expect(exported.spec).toMatchObject({
+      url: "https://github.com/acme/widgets",
+      draftGatedReview: true,
+      maxAutoRereviews: 4,
+    });
+  });
 });

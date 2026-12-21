@@ -15,7 +15,21 @@ const mockListReviewChat = vi.fn();
 const mockPostReviewChat = vi.fn();
 const mockMergePr = vi.fn();
 const mockGetPrStatus = vi.fn();
+const MockReviewGateError = vi.hoisted(() => {
+  class ReviewGateError extends Error {
+    statusCode = 409;
+    constructor(
+      public reasonCode: string,
+      message: string,
+    ) {
+      super(message);
+      this.name = "ReviewGateError";
+    }
+  }
+  return ReviewGateError;
+});
 vi.mock("../services/pr-review-service.js", () => ({
+  ReviewGateError: MockReviewGateError,
   launchPrReview: (...args: unknown[]) => mockLaunchPrReview(...args),
   getPrReview: (...args: unknown[]) => mockGetPrReview(...args),
   listPrReviewRuns: (...args: unknown[]) => mockListPrReviewRuns(...args),
@@ -92,6 +106,19 @@ describe("POST /api/pr-reviews", () => {
 
     expect(res.statusCode).toBe(400);
     expect(res.json()).toEqual({ error: "Could not parse PR URL" });
+  });
+
+  it("answers a draft-gate rejection with 409 and the machine-readable reason code", async () => {
+    mockLaunchPrReview.mockRejectedValue(new MockReviewGateError("draft_gate", "PR #7 is a draft"));
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/pr-reviews",
+      payload: { prUrl: "https://github.com/acme/widgets/pull/7" },
+    });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "PR #7 is a draft", reasonCode: "draft_gate" });
   });
 });
 
@@ -211,5 +238,13 @@ describe("PR review routes stay inside the caller's workspace", () => {
     expect(mockLaunchPrReview).toHaveBeenCalledWith(
       expect.objectContaining({ workspaceId: "ws-1", expectedWorkspaceId: "ws-1" }),
     );
+  });
+
+  it("answers a draft-gate re-review rejection with 409 and the reason code", async () => {
+    mockGetPrReview.mockResolvedValue({ ...foreign, workspaceId: "ws-1" });
+    mockReReview.mockRejectedValue(new MockReviewGateError("draft_gate", "PR is a draft"));
+    const res = await app.inject({ method: "POST", url: "/api/pr-reviews/rev-1/re-review" });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "PR is a draft", reasonCode: "draft_gate" });
   });
 });

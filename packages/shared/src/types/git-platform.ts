@@ -17,7 +17,7 @@ export interface PullRequest {
   mergeable: boolean | null;
   /** GitLab detailed_merge_status. */
   mergeStatus?: string;
-  draft: boolean;
+  draft?: boolean;
   headSha: string;
   baseBranch: string;
   /** The target repository, independent of the head fork. */
@@ -190,6 +190,7 @@ export interface GitPlatform {
       commitId?: string;
     },
   ): Promise<{ url: string }>;
+  setPullRequestDraft(ri: RepoIdentifier, number: number, draft: boolean): Promise<void>;
 
   // Issue reads/writes
   listIssues(

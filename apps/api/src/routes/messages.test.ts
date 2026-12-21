@@ -38,6 +38,14 @@ vi.mock("../services/task-message-delivery.js", () => ({
   deliverTaskMessage: (...args: unknown[]) => mockDeliverTaskMessage(...args),
 }));
 
+const mockMarkPrDraftBeforeWork = vi.fn();
+const mockRestorePrReadyIfWorkNotPending = vi.fn();
+vi.mock("../services/pr-draft-sync.js", () => ({
+  markPrDraftBeforeWork: (...args: unknown[]) => mockMarkPrDraftBeforeWork(...args),
+  restorePrReadyIfWorkNotPending: (...args: unknown[]) =>
+    mockRestorePrReadyIfWorkNotPending(...args),
+}));
+
 const mockPublishEvent = vi.fn();
 const mockGetRedisClient = vi.fn();
 vi.mock("../services/event-bus.js", () => ({
@@ -79,6 +87,8 @@ describe("POST /api/tasks/:id/message", () => {
       expire: vi.fn().mockResolvedValue(1),
     });
     mockMarkDelivered.mockResolvedValue(undefined);
+    mockMarkPrDraftBeforeWork.mockResolvedValue(undefined);
+    mockRestorePrReadyIfWorkNotPending.mockResolvedValue(undefined);
     app = await buildTestApp();
   });
 
@@ -275,6 +285,151 @@ describe("POST /api/tasks/:id/message", () => {
       expect(res.json().message.deliveredAt).not.toBeNull();
     },
   );
+
+  it("marks an open PR draft before user_message_resume", async () => {
+    mockGetTask.mockResolvedValue({
+      ...runningClaudeTask,
+      state: "needs_attention",
+      repoUrl: "https://github.com/acme/app",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      settings: { cautiousMode: false },
+      sessionId: "sess-1",
+    });
+    mockCanMessageTask.mockResolvedValue(true);
+    mockSendMessage.mockResolvedValue({
+      id: "msg-resume-draft",
+      taskId: "task-1",
+      userId: "user-1",
+      content: "please fix",
+      mode: "soft",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      deliveredAt: null,
+      ackedAt: null,
+    });
+    mockTransitionTask.mockResolvedValue(undefined);
+    mockQueueAdd.mockResolvedValue({ id: "job-1" });
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/tasks/task-1/message",
+      payload: { content: "please fix" },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(mockMarkPrDraftBeforeWork).toHaveBeenCalledWith({
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      taskId: "task-1",
+      settings: { cautiousMode: false },
+    });
+    expect(mockMarkPrDraftBeforeWork.mock.invocationCallOrder[0]).toBeLessThan(
+      mockTransitionTask.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("does not persist or publish a resume message when marking the PR draft fails", async () => {
+    mockGetTask.mockResolvedValue({
+      ...runningClaudeTask,
+      state: "needs_attention",
+      repoUrl: "https://github.com/acme/app",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      settings: {},
+      sessionId: "sess-1",
+    });
+    mockCanMessageTask.mockResolvedValue(true);
+    mockMarkPrDraftBeforeWork.mockRejectedValue(new Error("github down"));
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/tasks/task-1/message",
+      payload: { content: "please fix" },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockRecordTaskEvent).not.toHaveBeenCalled();
+    expect(mockPublishEvent).not.toHaveBeenCalled();
+    expect(mockTransitionTask).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockRestorePrReadyIfWorkNotPending).not.toHaveBeenCalled();
+  });
+
+  it("restores the PR ready when the resume transition fails after marking it draft", async () => {
+    const target = {
+      repoUrl: "https://github.com/acme/app",
+      workspaceId: "ws-1",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      taskId: "task-1",
+      settings: { cautiousMode: false },
+    };
+    mockGetTask.mockResolvedValue({
+      ...runningClaudeTask,
+      state: "needs_attention",
+      ...target,
+      sessionId: "sess-1",
+    });
+    mockCanMessageTask.mockResolvedValue(true);
+    mockSendMessage.mockResolvedValue({
+      id: "msg-resume-race",
+      taskId: "task-1",
+      userId: "user-1",
+      content: "please fix",
+      mode: "soft",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      deliveredAt: null,
+      ackedAt: null,
+    });
+    mockTransitionTask.mockRejectedValueOnce(new Error("state race"));
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/tasks/task-1/message",
+      payload: { content: "please fix" },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(target);
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it("returns 500 and does not queue the resume when marking the PR draft fails", async () => {
+    mockGetTask.mockResolvedValue({
+      ...runningClaudeTask,
+      state: "needs_attention",
+      repoUrl: "https://github.com/acme/app",
+      prUrl: "https://github.com/acme/app/pull/42",
+      prNumber: 42,
+      settings: {},
+      sessionId: "sess-1",
+    });
+    mockCanMessageTask.mockResolvedValue(true);
+    mockSendMessage.mockResolvedValue({
+      id: "msg-resume-draft-fail",
+      taskId: "task-1",
+      userId: "user-1",
+      content: "please fix",
+      mode: "soft",
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+      deliveredAt: null,
+      ackedAt: null,
+    });
+    mockMarkPrDraftBeforeWork.mockRejectedValue(new Error("github down"));
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/tasks/task-1/message",
+      payload: { content: "please fix" },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(mockTransitionTask).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
 
   it("resumes a stopped non-claude-code task (agent type is irrelevant for resume)", async () => {
     mockGetTask.mockResolvedValue({

@@ -117,7 +117,7 @@ async function dispatch(
 
     case "pr_review": {
       const { reReview } = await import("./pr-review-service.js");
-      const result = await reReview(trigger.targetId, undefined, runId);
+      const result = await reReview(trigger.targetId, undefined, runId, { manual: false });
       return { kind: "pr_review_run", id: result.run.id };
     }
 

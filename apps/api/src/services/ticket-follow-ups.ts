@@ -71,6 +71,7 @@ import {
   isNamedHost,
 } from "./gitlab-bot/settings.js";
 import * as taskService from "./task-service.js";
+import { markPrDraftBeforeWork, restorePrReadyIfWorkNotPending } from "./pr-draft-sync.js";
 import { ensureRoundTripSince, followUpFloor, roundTripMarks } from "./ticket-round-trip-marks.js";
 import {
   deliverWriteback,
@@ -228,6 +229,8 @@ function waitingPage(
       workspaceId: tasks.workspaceId,
       createdAt: tasks.createdAt,
       prUrl: tasks.prUrl,
+      prNumber: tasks.prNumber,
+      settings: tasks.settings,
       sessionId: tasks.sessionId,
       ticketExternalId: tasks.ticketExternalId,
       metadata: tasks.metadata,
@@ -459,7 +462,18 @@ async function resumeFromComments(
     prUrl: task.prUrl,
     branch: `optio/task-${task.id}`,
   });
+  const draftTarget = {
+    repoUrl: task.repoUrl,
+    workspaceId: task.workspaceId,
+    prUrl: task.prUrl,
+    prNumber: task.prNumber,
+    taskId: task.id,
+    settings: task.settings,
+  };
+  let drafted = false;
   try {
+    await markPrDraftBeforeWork(draftTarget);
+    drafted = true;
     await taskService.transitionTask(
       task.id,
       TaskState.QUEUED,
@@ -470,6 +484,7 @@ async function resumeFromComments(
       ),
     );
   } catch (err) {
+    if (drafted) await restorePrReadyIfWorkNotPending(draftTarget);
     // The work moved on meanwhile (a person resumed it, it merged): give the
     // comments back so a later sweep can take them while it waits again.
     await db.delete(ticketWritebacks).where(

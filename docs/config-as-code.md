@@ -49,7 +49,7 @@ prints it).
 | ------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Work`       | `metadata.name` | `when`, `where`, `who`, `what`, `then` (the New work form's attributes), `mergeWhenReady`, `retries`, `priority`, `secrets` (pod secrets by name), `environment` (connections / MCP servers / skills by **name**, setup commands, review, cautious mode, resume cap), `agent` (a persistent agent's slug, prompts, pod), `params`, `limits`, `pods`, `enabled` |
 | `Prompt`     | `metadata.name` | `kind` (prompt / review / job / task), `template` or `templateFile`, `params`, `defaultAgentType`                                                                                                                                                                                                                                                              |
-| `Repo`       | `spec.url`      | `defaultBranch` and settings for the image, pod setup, review, PR behavior, concurrency and pod resources. **Only the settings a manifest names are managed**. Configure the Slack webhook and trusted [worktree setup](tasks.md#installing-dependencies-in-a-pod) separately in the repository settings.                                                      |
+| `Repo`       | `spec.url`      | `defaultBranch` and settings for the image, pod setup, review, PR behavior (including `draftGatedReview`, `maxAutoRereviews`), concurrency and pod resources. **Only the settings a manifest names are managed**. Configure the Slack webhook and trusted [worktree setup](tasks.md#installing-dependencies-in-a-pod) separately in the repository settings.   |
 | `McpServer`  | `metadata.name` | `command`, `args`, `env` (values may be `${{SECRET_NAME}}`), `installCommand`, `repo` (scope), `enabled`                                                                                                                                                                                                                                                       |
 | `Skill`      | `metadata.name` | a custom skill — `prompt` / `promptFile` / `filesFrom` (a directory: `SKILL.md` is the prompt, the rest the files), `layout`, `files` — or a marketplace one — `source: { url, ref, path }`; plus `agentTypes`, `repo`, `enabled`                                                                                                                              |
 | `Connection` | `metadata.name` | `provider` (slug), `config` (secret fields as `${{SECRET_NAME}}` references), `repo` (scope), `enabled`, `assignments: [{ repo?, agentTypes?, permission? }]`                                                                                                                                                                                                  |
@@ -68,6 +68,13 @@ systemPromptFile, agentsMd | agentsMdFile, podLifecycle }`). A Task that runs
   so is work on a machine.
 - **`who.runtime`** is an agent runtime id, or `shell` for a Job that runs its
   prompt as a command.
+- **Draft-gated review and round limits** (`Repo`): `draftGatedReview`
+  (boolean, default `false`) enables [draft-gated
+  review](pull-requests.md#draft-gated-review) and applies only to GitHub
+  repositories. `maxAutoRereviews` (integer 1–100, nullable; unset or `null`
+  uses `3`) caps automatic re-reviews per PR; the cap applies whether or not
+  `draftGatedReview` is set. `cautiousMode` takes precedence over
+  `draftGatedReview`.
 - **References are names.** Repos by URL, connections / MCP servers / skills by
   name, secrets by name, agents by runtime id. An unknown name fails that
   manifest alone. A repo a manifest names must be registered (a `Repo`

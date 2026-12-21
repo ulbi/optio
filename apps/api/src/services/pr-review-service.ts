@@ -168,6 +168,7 @@ async function fetchPrContext(
   prTitle: string;
   prBody: string;
   headSha: string;
+  draft?: boolean;
   existingReviews: string;
   prComments: string;
   inlineComments: string;
@@ -178,7 +179,15 @@ async function fetchPrContext(
     workspaceId,
   });
 
-  const out = {
+  const out: {
+    prTitle: string;
+    prBody: string;
+    headSha: string;
+    draft?: boolean;
+    existingReviews: string;
+    prComments: string;
+    inlineComments: string;
+  } = {
     prTitle: "",
     prBody: "",
     headSha: "",
@@ -191,6 +200,7 @@ async function fetchPrContext(
   out.prTitle = prData.title;
   out.prBody = prData.body;
   out.headSha = prData.headSha;
+  out.draft = prData.draft;
 
   Object.assign(out, await readPrConversation(platform, ri, prNumber));
 
@@ -300,7 +310,7 @@ export async function listOpenPrs(
           title: pr.title,
           body: pr.body,
           state: pr.state,
-          draft: pr.draft,
+          draft: pr.draft ?? false,
           url: pr.url,
           headSha: pr.headSha,
           baseBranch: pr.baseBranch,
@@ -339,6 +349,153 @@ export async function listOpenPrs(
 // ── Create / launch ─────────────────────────────────────────────────────────
 
 export class ReviewScopeError extends Error {}
+
+export type ReviewGateReasonCode = "draft_gate" | "auto_rereview_limit" | "review_in_progress";
+
+export class ReviewGateError extends Error {
+  readonly statusCode = 409;
+  constructor(
+    readonly reasonCode: ReviewGateReasonCode,
+    message: string,
+    readonly transient = false,
+  ) {
+    super(message);
+    this.name = "ReviewGateError";
+  }
+}
+
+export function resolveMaxAutoRereviews(
+  repoConfig:
+    { maxAutoRereviews?: number | null; defaultBranch?: string | null } | null | undefined,
+): number {
+  return repoConfig?.maxAutoRereviews ?? 3;
+}
+
+type GateTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+type GateExecutor = Pick<typeof db, "select">;
+
+async function lockReviewGate(tx: GateTx, prReviewId: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`review-gate:${prReviewId}`}))`);
+}
+
+export async function assertDraftGateForReview(prReviewId: string, attempt: string): Promise<void> {
+  const [review] = await db.select().from(prReviews).where(eq(prReviews.id, prReviewId));
+  if (!review) return;
+  const { getRepoByUrl } = await import("./repo-service.js");
+  const repoConfig = await getRepoByUrl(review.repoUrl, review.workspaceId ?? undefined);
+  await assertFreshDraftGate({
+    repoConfig,
+    repoUrl: review.repoUrl,
+    prUrl: review.prUrl,
+    prNumber: review.prNumber,
+    attempt,
+    prReviewId: review.id,
+    workspaceId: review.workspaceId ?? null,
+  });
+}
+
+function draftGateActive(
+  repoConfig: Pick<RepoConfigLike, "draftGatedReview" | "gitPlatform">,
+  repoUrl: string,
+): boolean {
+  return (
+    repoConfig.draftGatedReview === true &&
+    resolveRepoPlatform(repoUrl, repoConfig.gitPlatform) === "github"
+  );
+}
+
+function logDraftGateSkip(entry: {
+  reasonCode: ReviewGateReasonCode;
+  reason: string;
+  prUrl: string;
+  prReviewId: string | null;
+  attempt: string;
+}) {
+  logger.warn({ event: "draft_gate.skip", ...entry }, "draft_gate.skip");
+}
+
+async function assertFreshDraftGate(input: {
+  repoConfig: Pick<RepoConfigLike, "draftGatedReview" | "gitPlatform"> | null | undefined;
+  repoUrl: string;
+  prUrl: string;
+  prNumber: number;
+  attempt: string;
+  prReviewId: string | null;
+  userId?: string;
+  workspaceId?: string | null;
+}): Promise<void> {
+  if (!input.repoConfig) {
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: "repo_not_configured",
+      prUrl: input.prUrl,
+      prReviewId: input.prReviewId,
+      attempt: input.attempt,
+    });
+    throw new ReviewGateError(
+      "draft_gate",
+      "Repository is not configured; cannot verify pull request draft status",
+    );
+  }
+  if (!draftGateActive(input.repoConfig, input.repoUrl)) return;
+  let draft: boolean | undefined;
+  try {
+    const { platform, ri } = await getGitPlatformForRepo(input.repoUrl, {
+      userId: input.userId,
+      server: !input.userId,
+      workspaceId: input.workspaceId ?? null,
+    });
+    const prData = await platform.getPullRequest(ri, input.prNumber);
+    draft = prData.draft;
+  } catch (err) {
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: `pr_read_error:${err instanceof Error ? err.message : String(err)}`,
+      prUrl: input.prUrl,
+      prReviewId: input.prReviewId,
+      attempt: input.attempt,
+    });
+    throw new ReviewGateError(
+      "draft_gate",
+      "Could not verify whether the pull request is a draft",
+      true,
+    );
+  }
+  if (draft !== false) {
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: draft === true ? "draft_pr" : "draft_unknown",
+      prUrl: input.prUrl,
+      prReviewId: input.prReviewId,
+      attempt: input.attempt,
+    });
+    throw new ReviewGateError(
+      "draft_gate",
+      draft === true
+        ? "Pull request is a draft; reviews are draft-gated"
+        : "Could not verify whether the pull request is a draft",
+    );
+  }
+}
+
+export async function countRecentAutoRereviews(
+  prReviewId: string,
+  executor: GateExecutor = db,
+): Promise<number> {
+  const [row] = await executor
+    .select({ count: sql<number>`count(*)::int` })
+    .from(prReviewEvents)
+    .where(
+      sql`${prReviewEvents.prReviewId} = ${prReviewId}
+        AND (${prReviewEvents.trigger} LIKE 'auto_rereview_%' OR ${prReviewEvents.trigger} LIKE 'auto_relaunch%')
+        AND ${prReviewEvents.createdAt} > COALESCE(
+          (SELECT MAX(e2.created_at) FROM pr_review_events e2
+            WHERE e2.pr_review_id = ${prReviewId}
+              AND e2.trigger IN ('user_rereview', 'user_submit', 'user_relaunch', 'user_cancel')),
+          '1970-01-01'::timestamptz)`,
+    );
+  return Number(row?.count ?? 0);
+}
 
 interface LaunchPrReviewInput {
   /** MCP pins the exact tenant, including the null local tenant, across lookups/races. */
@@ -435,12 +592,48 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
   checkScope(existing);
   // A teammate restarting an existing review uses the organization's git
   // access for the PR context, just as the pod uses its credentials.
-  const prContext = await fetchPrContext(
-    repoUrl,
-    prNumber,
-    existing && existing.createdBy !== input.createdBy ? undefined : input.createdBy,
-    repoConfig.workspaceId ?? null,
-  );
+  const gateActive = draftGateActive(repoConfig, repoUrl);
+  const gateAttempt = existing ? "relaunch" : "launch";
+  let prContext: Awaited<ReturnType<typeof fetchPrContext>>;
+  try {
+    prContext = await fetchPrContext(
+      repoUrl,
+      prNumber,
+      existing && existing.createdBy !== input.createdBy ? undefined : input.createdBy,
+      repoConfig.workspaceId ?? null,
+    );
+  } catch (err) {
+    if (gateActive) {
+      logDraftGateSkip({
+        reasonCode: "draft_gate",
+        reason: `pr_read_error:${err instanceof Error ? err.message : String(err)}`,
+        prUrl: input.prUrl,
+        prReviewId: existing?.id ?? null,
+        attempt: gateAttempt,
+      });
+      throw new ReviewGateError(
+        "draft_gate",
+        "Could not verify whether the pull request is a draft",
+        true,
+      );
+    }
+    throw err;
+  }
+  if (gateActive && prContext.draft !== false) {
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: prContext.draft === true ? "draft_pr" : "draft_unknown",
+      prUrl: input.prUrl,
+      prReviewId: existing?.id ?? null,
+      attempt: gateAttempt,
+    });
+    throw new ReviewGateError(
+      "draft_gate",
+      prContext.draft === true
+        ? "Pull request is a draft; reviews are draft-gated"
+        : "Could not verify whether the pull request is a draft",
+    );
+  }
   if (!prContext.headSha) throw new Error("Could not determine PR head SHA");
 
   const origin = input.origin ?? "manual";
@@ -459,43 +652,102 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
     // compare-and-swap on the version it saw: two sweeps (two API
     // instances) relaunching the same review start one run, not two. A
     // person's launch (no `seenVersion`) relaunches the review as it is now.
-    const [reset] = await db
-      .update(prReviews)
-      .set({
-        headSha: prContext.headSha,
-        state: input.startInWaitingCi ? PrReviewState.WAITING_CI : PrReviewState.QUEUED,
-        origin,
-        verdict: null,
-        summary: null,
-        fileComments: null,
-        submittedAt: null,
-        autoSubmitted: false,
-        errorMessage: null,
-        controlIntent: null,
-        reconcileBackoffUntil: null,
-        reconcileAttempts: 0,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(prReviews.id, existing.id),
-          input.seenVersion ? updatedAtMatches(prReviews.updatedAt, input.seenVersion) : undefined,
-        ),
-      )
-      .returning();
+    const reset = await db.transaction(async (tx) => {
+      await lockReviewGate(tx, existing.id);
+      const [fresh] = await tx.select().from(prReviews).where(eq(prReviews.id, existing.id));
+      if (!fresh) return null;
+      if (input.seenVersion && fresh.updatedAt.getTime() !== input.seenVersion.getTime()) {
+        return null;
+      }
+      if (fresh.state === PrReviewState.REVIEWING || fresh.state === PrReviewState.QUEUED) {
+        throw new ReviewGateError("review_in_progress", "PR review is already in progress");
+      }
+      const promotingWaitingCi = fresh.state === PrReviewState.WAITING_CI;
+      if (
+        gateActive &&
+        origin === "auto" &&
+        !promotingWaitingCi &&
+        (fresh.origin === "manual" || fresh.userEngaged)
+      ) {
+        return { unchanged: true as const, review: fresh };
+      }
+      const effectiveOrigin: PrReviewOrigin = gateActive
+        ? fresh.origin === "manual" || origin === "manual" || fresh.userEngaged
+          ? "manual"
+          : "auto"
+        : origin;
+      const effectiveUserEngaged = gateActive
+        ? fresh.userEngaged || effectiveOrigin === "manual"
+        : fresh.userEngaged || origin === "manual";
+      if (effectiveOrigin === "auto" && !fresh.userEngaged && !promotingWaitingCi) {
+        const limit = resolveMaxAutoRereviews(repoConfig);
+        const used = await countRecentAutoRereviews(existing.id, tx);
+        if (used >= limit) {
+          logDraftGateSkip({
+            reasonCode: "auto_rereview_limit",
+            reason: `limit_reached:${used}/${limit}`,
+            prUrl: input.prUrl,
+            prReviewId: existing.id,
+            attempt: gateAttempt,
+          });
+          throw new ReviewGateError(
+            "auto_rereview_limit",
+            `Automatic re-review limit reached (${limit})`,
+          );
+        }
+      }
+      const [row] = await tx
+        .update(prReviews)
+        .set({
+          headSha: prContext.headSha,
+          state: input.startInWaitingCi ? PrReviewState.WAITING_CI : PrReviewState.QUEUED,
+          origin: effectiveOrigin,
+          userEngaged: effectiveUserEngaged,
+          verdict: null,
+          summary: null,
+          fileComments: null,
+          submittedAt: null,
+          autoSubmitted: false,
+          errorMessage: null,
+          controlIntent: null,
+          reconcileBackoffUntil: null,
+          reconcileAttempts: 0,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(prReviews.id, existing.id),
+            input.seenVersion
+              ? updatedAtMatches(prReviews.updatedAt, input.seenVersion)
+              : undefined,
+          ),
+        )
+        .returning();
+      if (!row) return null;
+      await tx.insert(prReviewEvents).values({
+        prReviewId: row.id,
+        fromState: fresh.state as PrReviewState,
+        toState: row.state as PrReviewState,
+        trigger: promotingWaitingCi
+          ? effectiveOrigin === "auto"
+            ? "auto_promote_waiting_ci"
+            : "user_relaunch"
+          : effectiveOrigin === "auto"
+            ? "auto_relaunch"
+            : "user_relaunch",
+      });
+      return { unchanged: false as const, row };
+    });
     if (!reset) {
       const theirs = (await findReviewByUrl(input.prUrl)) ?? existing;
       checkScope(theirs);
       logger.info({ prUrl: input.prUrl, reviewId: theirs.id }, "PR review relaunched elsewhere");
       return { review: theirs, raced: true as const };
     }
-    review = reset;
-    await db.insert(prReviewEvents).values({
-      prReviewId: review.id,
-      fromState: existing.state as PrReviewState,
-      toState: review.state as PrReviewState,
-      trigger: origin === "auto" ? "auto_relaunch" : "user_relaunch",
-    });
+    if (reset.unchanged) {
+      return { review: reset.review, raced: true as const };
+    }
+    review = reset.row;
   } else {
     try {
       [review] = await db
@@ -570,6 +822,8 @@ interface RepoConfigLike {
   reviewEnabled?: boolean | null;
   reviewDepth?: string | null;
   maxTurnsReview?: number | null;
+  draftGatedReview?: boolean | null;
+  maxAutoRereviews?: number | null;
 }
 
 export async function enqueueReviewRun(
@@ -583,6 +837,7 @@ export async function enqueueReviewRun(
     repoConfig?: RepoConfigLike;
     createdBy?: string;
     controllerGrant?: ReviewControllerGrant;
+    manual?: boolean;
   },
 ): Promise<PrReviewRun> {
   if (opts.id) {
@@ -627,12 +882,65 @@ export async function enqueueReviewRun(
   let headSha = review.headSha;
   const launcher = opts.createdBy === review.createdBy ? opts.createdBy : undefined;
   if (kind === "chat") {
+    if (draftGateActive(repoConfig, review.repoUrl)) {
+      await assertFreshDraftGate({
+        repoConfig,
+        repoUrl: review.repoUrl,
+        prUrl: review.prUrl,
+        prNumber: review.prNumber,
+        attempt: "enqueue_chat",
+        prReviewId: review.id,
+        userId: launcher,
+        workspaceId: review.workspaceId ?? null,
+      });
+    }
     renderedPrompt = opts.prompt ?? "";
     taskFileContent = "";
   } else {
-    const prContext =
-      opts.prContext ??
-      (await fetchPrContext(review.repoUrl, review.prNumber, launcher, review.workspaceId ?? null));
+    const gateActive = draftGateActive(repoConfig, review.repoUrl);
+    const gateAttempt = `enqueue_${kind}`;
+    let prContext: Awaited<ReturnType<typeof fetchPrContext>>;
+    try {
+      prContext =
+        opts.prContext ??
+        (await fetchPrContext(
+          review.repoUrl,
+          review.prNumber,
+          launcher,
+          review.workspaceId ?? null,
+        ));
+    } catch (err) {
+      if (gateActive) {
+        logDraftGateSkip({
+          reasonCode: "draft_gate",
+          reason: `pr_read_error:${err instanceof Error ? err.message : String(err)}`,
+          prUrl: review.prUrl,
+          prReviewId: review.id,
+          attempt: gateAttempt,
+        });
+        throw new ReviewGateError(
+          "draft_gate",
+          "Could not verify whether the pull request is a draft",
+          true,
+        );
+      }
+      throw err;
+    }
+    if (gateActive && prContext.draft !== false) {
+      logDraftGateSkip({
+        reasonCode: "draft_gate",
+        reason: prContext.draft === true ? "draft_pr" : "draft_unknown",
+        prUrl: review.prUrl,
+        prReviewId: review.id,
+        attempt: gateAttempt,
+      });
+      throw new ReviewGateError(
+        "draft_gate",
+        prContext.draft === true
+          ? "Pull request is a draft; reviews are draft-gated"
+          : "Could not verify whether the pull request is a draft",
+      );
+    }
     headSha = prContext.headSha || headSha;
 
     const template =
@@ -751,19 +1059,90 @@ export async function enqueueReviewRun(
       timestamp: new Date().toISOString(),
     }).catch(() => {});
   } else {
-    [run] = await db.insert(prReviewRuns).values(values).returning();
-    if (review.state !== PrReviewState.REVIEWING) {
-      await transitionPrReview(prReviewId, PrReviewState.REVIEWING, `launch_${kind}`, {
-        runId: run.id,
+    const inserted = await db.transaction(async (tx) => {
+      await lockReviewGate(tx, prReviewId);
+      const [fresh] = await tx.select().from(prReviews).where(eq(prReviews.id, prReviewId));
+      let current = fresh;
+      if (kind === "rereview" && opts.manual && fresh) {
+        const [updated] = await tx
+          .update(prReviews)
+          .set({ origin: "manual", userEngaged: true, updatedAt: new Date() })
+          .where(eq(prReviews.id, prReviewId))
+          .returning();
+        current = updated;
+      }
+      const isManualRereview = kind === "rereview" && opts.manual === true;
+      const isAutoRereview =
+        kind === "rereview" &&
+        !isManualRereview &&
+        current?.origin === "auto" &&
+        !current?.userEngaged;
+      if (isAutoRereview) {
+        const limit = resolveMaxAutoRereviews(repoConfig);
+        const used = await countRecentAutoRereviews(prReviewId, tx);
+        if (used >= limit) {
+          logDraftGateSkip({
+            reasonCode: "auto_rereview_limit",
+            reason: `limit_reached:${used}/${limit}`,
+            prUrl: review.prUrl,
+            prReviewId: review.id,
+            attempt: `enqueue_${kind}`,
+          });
+          throw new ReviewGateError(
+            "auto_rereview_limit",
+            `Automatic re-review limit reached (${limit})`,
+          );
+        }
+      }
+      const stateBefore = (current?.state ?? review.state) as PrReviewState;
+      if (stateBefore === PrReviewState.REVIEWING) {
+        throw new ReviewGateError("review_in_progress", "PR review is already in progress");
+      }
+      const [row] = await tx.insert(prReviewRuns).values(values).returning();
+      if (isAutoRereview) {
+        await tx.insert(prReviewEvents).values({
+          prReviewId,
+          runId: row.id,
+          fromState: stateBefore,
+          toState: PrReviewState.REVIEWING,
+          trigger: "auto_rereview_launch",
+        });
+      } else if (isManualRereview) {
+        await tx.insert(prReviewEvents).values({
+          prReviewId,
+          runId: row.id,
+          fromState: stateBefore,
+          toState: PrReviewState.REVIEWING,
+          trigger: "user_rereview",
+          userId: opts.createdBy ?? null,
+        });
+      }
+      await tx
+        .update(prReviews)
+        .set({
+          state: PrReviewState.REVIEWING,
+          ...(headSha !== review.headSha ? { headSha } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(prReviews.id, prReviewId));
+      await tx.insert(prReviewEvents).values({
+        prReviewId,
+        runId: row.id,
+        fromState: stateBefore,
+        toState: PrReviewState.REVIEWING,
+        trigger: `launch_${kind}`,
       });
-    }
-  }
-  // Pin the fresh head_sha if it drifted.
-  if (headSha !== review.headSha) {
-    await db
-      .update(prReviews)
-      .set({ headSha, updatedAt: new Date() })
-      .where(eq(prReviews.id, prReviewId));
+      return { row, fromState: stateBefore };
+    });
+    run = inserted.row;
+    await publishEvent({
+      type: "pr_review:state_changed" as never,
+      prReviewId,
+      fromState: inserted.fromState as PrReviewState,
+      toState: PrReviewState.REVIEWING,
+      trigger: `launch_${kind}`,
+      timestamp: new Date().toISOString(),
+    }).catch(() => {});
   }
 
   const { prReviewRunQueue } = await import("../workers/pr-review-worker.js");
@@ -896,7 +1275,7 @@ export async function parseReviewOutput(runId: string, draftFile = ""): Promise<
     repoConfig?.externalReviewMode === "on_pr_post"
   ) {
     try {
-      await submitReview(review.id);
+      await submitReview(review.id, undefined, "auto_submit");
       await db
         .update(prReviews)
         .set({ autoSubmitted: true, updatedAt: new Date() })
@@ -935,6 +1314,7 @@ function extractVerdictJson(
 export async function submitReview(
   id: string,
   userId?: string,
+  attempt = "submit",
 ): Promise<{ review: PrReview; reviewUrl?: string }> {
   const [review] = await db.select().from(prReviews).where(eq(prReviews.id, id));
   if (!review) throw new Error("PR review not found");
@@ -944,6 +1324,18 @@ export async function submitReview(
   }
 
   const repoUrl = review.repoUrl;
+  const { getRepoByUrl } = await import("./repo-service.js");
+  const repoConfig = await getRepoByUrl(repoUrl, review.workspaceId ?? undefined);
+  await assertFreshDraftGate({
+    repoConfig,
+    repoUrl,
+    prUrl: review.prUrl,
+    prNumber: review.prNumber,
+    attempt,
+    prReviewId: review.id,
+    userId,
+    workspaceId: review.workspaceId ?? null,
+  });
   const { platform, ri } = await getGitPlatformForRepo(repoUrl, {
     userId,
     server: !userId,
@@ -977,9 +1369,12 @@ export async function submitReview(
     .update(prReviews)
     .set({ submittedAt: new Date(), updatedAt: new Date() })
     .where(eq(prReviews.id, id));
-  const updated = await transitionPrReview(id, PrReviewState.SUBMITTED, "user_submit", {
-    userId,
-  });
+  const updated = await transitionPrReview(
+    id,
+    PrReviewState.SUBMITTED,
+    attempt === "auto_submit" ? "auto_submit" : "user_submit",
+    { userId },
+  );
 
   return { review: updated ?? review, reviewUrl: result.url };
 }
@@ -990,19 +1385,29 @@ export async function reReview(
   id: string,
   userId?: string,
   runId?: string,
+  opts?: { manual?: boolean },
 ): Promise<{ review: PrReview; run: PrReviewRun }> {
   const [review] = await db.select().from(prReviews).where(eq(prReviews.id, id));
   if (!review) throw new Error("PR review not found");
 
+  const { getRepoByUrl } = await import("./repo-service.js");
+  const repoConfig = await getRepoByUrl(review.repoUrl, review.workspaceId ?? undefined);
+  await assertFreshDraftGate({
+    repoConfig,
+    repoUrl: review.repoUrl,
+    prUrl: review.prUrl,
+    prNumber: review.prNumber,
+    attempt: "rereview",
+    prReviewId: review.id,
+    userId,
+    workspaceId: review.workspaceId ?? null,
+  });
+
   // Mark as manual origin on user-initiated re-review so auto-submit
   // doesn't kick in.
-  await db
-    .update(prReviews)
-    .set({ origin: "manual", userEngaged: true, updatedAt: new Date() })
-    .where(eq(prReviews.id, id));
-
   const run = await enqueueReviewRun(id, "rereview", {
     createdBy: userId,
+    manual: opts?.manual !== false,
     ...(runId ? { id: runId } : {}),
   });
   const [fresh] = await db.select().from(prReviews).where(eq(prReviews.id, id));
@@ -1145,6 +1550,7 @@ export async function markStale(prReviewId: string): Promise<PrReview | null> {
     toState: PrReviewState.STALE,
     trigger: "new_commits",
   });
+  await enqueueReconcile({ kind: "pr-review", id: prReviewId }, { reason: "marked_stale" });
   await publishEvent({
     type: "pr_review:stale" as never,
     prReviewId,

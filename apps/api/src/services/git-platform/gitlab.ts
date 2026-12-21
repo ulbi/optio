@@ -2,6 +2,7 @@ import type { GitHubFailure } from "./github.js";
 import { guardedFetch } from "../../utils/outbound-url.js";
 import type { Branch, BrowsableRepository, PlatformLocation } from "@optio/shared";
 import { defaultBranchFirst } from "./pr-search.js";
+import { logger } from "../../logger.js";
 import type {
   GitPlatform,
   RepoIdentifier,
@@ -615,6 +616,13 @@ export class GitLabPlatform implements GitPlatform {
   }
 
   // ── PR/MR writes ──────────────────────────────────────────────────────────
+
+  async setPullRequestDraft(ri: RepoIdentifier, number: number, draft: boolean): Promise<void> {
+    logger.info(
+      { platform: "gitlab", repo: `${ri.owner}/${ri.repo}`, prNumber: number, draft },
+      "setPullRequestDraft not supported, no-op",
+    );
+  }
 
   /**
    * Merge with the project's merge method, optionally pinned to the checked
