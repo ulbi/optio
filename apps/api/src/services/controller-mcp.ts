@@ -191,6 +191,7 @@ export function createControllerMcp(
                       : err instanceof SessionApprovalError
                         ? err.message
                         : "Controller operation failed. Check the work state before retrying.",
+                  ...(gate ? { reasonCode: err.reasonCode } : {}),
                   status: known ? err.status : gate ? 409 : 500,
                 }),
               },

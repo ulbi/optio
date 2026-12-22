@@ -1,7 +1,16 @@
-import { eq, desc, and, or, ilike, gte, lte, isNull, sql } from "drizzle-orm";
+import { eq, desc, and, or, ilike, gte, lte, isNull, sql, inArray } from "drizzle-orm";
 import { ensurePrimaryPrRow, prNumberFromUrl } from "./task-pr-service.js";
 import { db } from "../db/client.js";
-import { tasks, taskEvents, taskLogs, users, repos, workRuns } from "../db/schema.js";
+import {
+  tasks,
+  taskComments,
+  taskEvents,
+  taskLogs,
+  taskPrs,
+  users,
+  repos,
+  workRuns,
+} from "../db/schema.js";
 import * as runLogService from "./run-log-service.js";
 import {
   TaskState,
@@ -52,26 +61,30 @@ function withoutRetentionMarker(
   return rest;
 }
 
-export async function createTask(
-  input: CreateTaskInput & {
-    id?: string;
-    workspaceId?: string | null;
-    /** The work definition (scheduled Task) spawning it. */
-    workId?: string | null;
-    /** Null = the organization's; see services/work-ownership.ts. */
-    ownerUserId?: string | null;
-    /** Secrets (by name) the agent gets in its pod; null = the workspace's default. */
-    podSecrets?: string[] | null;
-    /** What it changes about the repo's agent environment; null = the repo's. */
-    settings?: WorkSettings | null;
-    /** When / by whom a person confirmed `autoMerge: true` (shared work/auto-merge.ts). */
-    autoMergeConfirmedAt?: Date | null;
-    autoMergeConfirmedBy?: string | null;
-  },
-) {
+type CreateTaskRowInput = CreateTaskInput & {
+  id?: string;
+  workspaceId?: string | null;
+  /** The work definition (scheduled Task) spawning it. */
+  workId?: string | null;
+  /** Null = the organization's; see services/work-ownership.ts. */
+  ownerUserId?: string | null;
+  /** Secrets (by name) the agent gets in its pod; null = the workspace's default. */
+  podSecrets?: string[] | null;
+  /** What it changes about the repo's agent environment; null = the repo's. */
+  settings?: WorkSettings | null;
+  /** When / by whom a person confirmed `autoMerge: true` (shared work/auto-merge.ts). */
+  autoMergeConfirmedAt?: Date | null;
+  autoMergeConfirmedBy?: string | null;
+};
+
+export async function createTask(input: CreateTaskRowInput) {
+  return (await insertTaskIfAbsent(input)).task;
+}
+
+async function insertTaskIfAbsent(input: CreateTaskRowInput) {
   if (input.id) {
     const existing = await getTask(input.id);
-    if (existing) return existing;
+    if (existing) return { task: existing, created: false };
   }
   // No branch given = the repo's default branch, not "main" (#643).
   const repoBranch =
@@ -112,15 +125,45 @@ export async function createTask(
     })
     .returning();
 
-  await publishEvent({
-    type: "task:created",
-    taskId: task.id,
-    title: task.title,
-    timestamp: new Date().toISOString(),
-    ownerUserId: task.ownerUserId ?? null,
-  });
+  try {
+    await publishEvent({
+      type: "task:created",
+      taskId: task.id,
+      title: task.title,
+      timestamp: new Date().toISOString(),
+      ownerUserId: task.ownerUserId ?? null,
+    });
+  } catch (err) {
+    await removeOrphanTask(task.id);
+    throw err;
+  }
 
-  return task;
+  return { task, created: true };
+}
+
+async function removeOrphanTask(taskId: string): Promise<void> {
+  try {
+    await db.transaction(async (tx) => {
+      const [current] = await tx
+        .select({ state: tasks.state })
+        .from(tasks)
+        .where(eq(tasks.id, taskId))
+        .for("update");
+      if (!current || (current.state !== TaskState.PENDING && current.state !== TaskState.QUEUED)) {
+        return;
+      }
+      await tx.delete(taskComments).where(eq(taskComments.taskId, taskId));
+      await tx.delete(taskEvents).where(eq(taskEvents.taskId, taskId));
+      await tx.delete(taskPrs).where(eq(taskPrs.taskId, taskId));
+      await tx
+        .delete(tasks)
+        .where(
+          and(eq(tasks.id, taskId), inArray(tasks.state, [TaskState.PENDING, TaskState.QUEUED])),
+        );
+    });
+  } catch (err) {
+    logger.warn({ err, taskId }, "orphan_task.cleanup_failed");
+  }
 }
 
 /** Why a task can't be submitted as asked (the caller answers 400). */
@@ -160,6 +203,8 @@ export async function resolveTaskAgent(input: {
  */
 export async function submitTask(
   input: Omit<CreateTaskInput, "agentType" | "dependsOn"> & {
+    /** Caller-supplied id, known before the task exists (e.g. for a PR-inbox restore path). */
+    id?: string;
     agentType?: string | null;
     workspaceId?: string | null;
     ownerUserId?: string | null;
@@ -175,8 +220,19 @@ export async function submitTask(
 ) {
   const agentType = await resolveTaskAgent(input);
   const { dependsOn, ...rest } = input;
-  const task = await createTask({ ...rest, agentType, createdBy: userId ?? input.createdBy });
-  if (beforeQueue) await beforeQueue(task);
+  const { task, created } = await insertTaskIfAbsent({
+    ...rest,
+    agentType,
+    createdBy: userId ?? input.createdBy,
+  });
+  if (beforeQueue) {
+    try {
+      await beforeQueue(task);
+    } catch (err) {
+      if (created) await removeOrphanTask(task.id);
+      throw err;
+    }
+  }
   if (dependsOn && dependsOn.length > 0) {
     const { addDependencies } = await import("./dependency-service.js");
     try {
@@ -198,35 +254,40 @@ export async function submitTask(
   // request resumes. Only queue a still-pending task; never reset an attempt
   // that the other server has already started. Lock the check and transition
   // together so reconciliation cannot advance it between them.
-  const submission = await db.transaction(async (tx) => {
-    const [current] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update");
-    if (!current) throw new Error(`Task not found: ${task.id}`);
-    if (current.state !== TaskState.PENDING) return { task: current, written: null };
-    const written = await writeTransition(
-      tx,
-      task.id,
-      TaskState.QUEUED,
-      "task_submitted",
-      undefined,
-      userId,
+  try {
+    const submission = await db.transaction(async (tx) => {
+      const [current] = await tx.select().from(tasks).where(eq(tasks.id, task.id)).for("update");
+      if (!current) throw new Error(`Task not found: ${task.id}`);
+      if (current.state !== TaskState.PENDING) return { task: current, written: null };
+      const written = await writeTransition(
+        tx,
+        task.id,
+        TaskState.QUEUED,
+        "task_submitted",
+        undefined,
+        userId,
+      );
+      return { task: written.updatedTask, written };
+    });
+    if (!submission.written) return submission.task;
+    await announceTransition(submission.written);
+    // Dynamic import: the task worker imports this module.
+    const { taskQueue } = await import("../workers/task-worker.js");
+    await taskQueue.add(
+      "process-task",
+      { taskId: task.id },
+      {
+        jobId: task.id,
+        priority: task.priority ?? 100,
+        attempts: task.maxRetries + 1,
+        backoff: { type: "exponential", delay: 5000 },
+      },
     );
-    return { task: written.updatedTask, written };
-  });
-  if (!submission.written) return submission.task;
-  await announceTransition(submission.written);
-  // Dynamic import: the task worker imports this module.
-  const { taskQueue } = await import("../workers/task-worker.js");
-  await taskQueue.add(
-    "process-task",
-    { taskId: task.id },
-    {
-      jobId: task.id,
-      priority: task.priority ?? 100,
-      attempts: task.maxRetries + 1,
-      backoff: { type: "exponential", delay: 5000 },
-    },
-  );
-  return submission.task;
+    return submission.task;
+  } catch (err) {
+    if (created) await removeOrphanTask(task.id);
+    throw err;
+  }
 }
 
 export async function getTask(id: string) {

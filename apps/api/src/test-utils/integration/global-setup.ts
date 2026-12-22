@@ -165,6 +165,9 @@ async function buildTemplate(): Promise<void> {
       }
     }
 
+    const isLockTimeout = (err: unknown): boolean =>
+      typeof err === "object" && err !== null && (err as { code?: string }).code === "55P03";
+
     const migrateTemplate = async () => {
       const templateSql = postgres(withDatabase(adminUrl(), TEMPLATE_DB), { max: 1 });
       try {
@@ -178,20 +181,36 @@ async function buildTemplate(): Promise<void> {
       }
     };
 
+    // A concurrent globalSetup may still be migrating the template: its
+    // advisory-lock wait hits the runner's 10s lock_timeout (55P03), which
+    // is not a broken template — wait and retry instead of rebuilding.
+    const migrateTemplateWaiting = async (): Promise<void> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await migrateTemplate();
+          return;
+        } catch (err) {
+          if (!isLockTimeout(err) || attempt >= 30) throw err;
+          console.warn(`[integration] template migration waited on a concurrent run — retrying`);
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+    };
+
     const exists = await admin`SELECT 1 FROM pg_database WHERE datname = ${TEMPLATE_DB}`;
     if (exists.length === 0) {
       // A concurrent globalSetup (integration + e2e running at once) may have
       // just created it — losing that race is fine, migrateTemplate() below
       // serializes on the migration advisory lock.
       await admin.unsafe(`CREATE DATABASE "${TEMPLATE_DB}"`).catch(() => {});
-      await migrateTemplate();
+      await migrateTemplateWaiting();
       return;
     }
 
     try {
       // Existing template: built from this same migration set, so migrateSafe (hash-based and
       // idempotent) applies nothing; it only confirms the template is whole.
-      await migrateTemplate();
+      await migrateTemplateWaiting();
     } catch (err) {
       // A locally-edited migration changes its hash and re-application fails.
       // Rebuild the template from scratch once before giving up.
@@ -200,7 +219,7 @@ async function buildTemplate(): Promise<void> {
       );
       await admin.unsafe(`DROP DATABASE IF EXISTS "${TEMPLATE_DB}" WITH (FORCE)`);
       await admin.unsafe(`CREATE DATABASE "${TEMPLATE_DB}"`);
-      await migrateTemplate();
+      await migrateTemplateWaiting();
     }
   } finally {
     await admin.end({ timeout: 5 });

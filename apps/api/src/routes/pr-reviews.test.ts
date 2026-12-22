@@ -247,4 +247,24 @@ describe("PR review routes stay inside the caller's workspace", () => {
     expect(res.statusCode).toBe(409);
     expect(res.json()).toEqual({ error: "PR is a draft", reasonCode: "draft_gate" });
   });
+
+  it("answers a draft-gate chat rejection with 409 and the reason code", async () => {
+    mockGetPrReview.mockResolvedValue({ ...foreign, workspaceId: "ws-1" });
+    mockPostReviewChat.mockRejectedValue(new MockReviewGateError("draft_gate", "PR is a draft"));
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/pr-reviews/rev-1/chat",
+      payload: { message: "look at this" },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "PR is a draft", reasonCode: "draft_gate" });
+  });
+
+  it("answers a draft-gate submit rejection with 409 and the reason code", async () => {
+    mockGetPrReview.mockResolvedValue({ ...foreign, workspaceId: "ws-1" });
+    mockSubmitReview.mockRejectedValue(new MockReviewGateError("draft_gate", "PR is a draft"));
+    const res = await app.inject({ method: "POST", url: "/api/pr-reviews/rev-1/submit" });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: "PR is a draft", reasonCode: "draft_gate" });
+  });
 });

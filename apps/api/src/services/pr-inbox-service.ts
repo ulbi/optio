@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { stripTrailingSlashes } from "@optio/shared";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
@@ -552,10 +553,14 @@ export async function sendPrToAgent(input: {
     prNumber: facts.number,
   };
   await markPrDraftBeforeWork(draftTarget);
+  // The id exists before the task does, so a failed submit can still find a
+  // task row that was created but never queued.
+  const createdTaskId = randomUUID();
   let task;
   try {
     task = await taskService.submitTask(
       {
+        id: createdTaskId,
         ownerUserId: plan.ownerUserId,
         podSecrets: plan.podSecrets ?? null,
         title: prAgentTitle(facts, input.action),
@@ -573,7 +578,7 @@ export async function sendPrToAgent(input: {
       },
     );
   } catch (err) {
-    await restorePrReadyIfWorkNotPending(draftTarget);
+    await restorePrReadyIfWorkNotPending(draftTarget, createdTaskId);
     throw err;
   }
   invalidatePrInboxRepo(repo.repoUrl);

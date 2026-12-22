@@ -90,6 +90,8 @@ export async function stageDatabase(untilTag: string): Promise<StagedDatabase> {
   }
   const url = new URL(adminUrl);
   url.pathname = `/${name}`;
+  // Tests hold a lock in one pooled connection while the migration reserves the
+  // second; reserve() waits forever if the pool is exhausted, so keep max >= 2.
   const sql = postgres(url.toString(), { max: 2, onnotice: () => {} });
   const db = drizzle(sql, { schema });
   await migrateSafe(db, partial);

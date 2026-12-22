@@ -211,6 +211,8 @@ export async function createRepo(data: {
         fullName: data.fullName,
         defaultBranch: data.defaultBranch ?? "main",
         isPrivate: data.isPrivate ?? false,
+        ...(data.draftGatedReview !== undefined ? { draftGatedReview: data.draftGatedReview } : {}),
+        ...(data.maxAutoRereviews !== undefined ? { maxAutoRereviews: data.maxAutoRereviews } : {}),
         updatedAt: new Date(),
       },
     })

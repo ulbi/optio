@@ -80,6 +80,14 @@ describe("Repo detail draft-gated review settings", () => {
     expect(toggle).toBeChecked();
     const limit = screen.getByLabelText("Auto re-reviews per PR") as HTMLInputElement;
     expect(limit.value).toBe("5");
+    expect(
+      screen.getByText(
+        /implementation instance keeps PRs draft while work is in progress and marks them ready when a run finishes successfully/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/review instance starts reviews only for PRs that are ready for review/),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/Cautious Mode takes precedence/)).not.toBeInTheDocument();
   });
 
@@ -121,6 +129,8 @@ describe("Repo detail draft-gated review settings", () => {
     });
     await renderPage();
     expect(await screen.findByText(/Cautious Mode takes precedence/)).toBeInTheDocument();
+    expect(screen.getByText(/never marks a PR ready/)).toBeInTheDocument();
+    expect(screen.queryByText(/has no effect/)).not.toBeInTheDocument();
   });
 
   it("shows no warning when only cautious mode is set", async () => {

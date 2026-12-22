@@ -4,7 +4,7 @@
  * tasks staying private, the per-repo cache, and "Send to agent" creating a
  * task that tracks the PR before it is queued.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { parseRepoUrl, type PrFacts } from "@optio/shared";
 import { db } from "../db/client.js";
@@ -327,6 +327,206 @@ describe("pr-inbox-service", () => {
     expect(rows).toEqual([]);
   });
 
+  it("send to agent: leaves the PR draft when submit failed after the task was created", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-queued",
+      fullName: "acme/draft-queued",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-queued/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-queued", headBranch: "fix-it" }),
+    ]);
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    let createdId: string | undefined;
+    const spy = vi
+      .spyOn(taskService, "submitTask")
+      .mockImplementationOnce(async (input, _userId, beforeQueue) => {
+        createdId = input.id;
+        const created = await insertTask({
+          id: input.id,
+          workspaceId: ws.id,
+          repoUrl: "https://github.com/acme/draft-queued",
+          prUrl: url,
+          state: "pending",
+          createdBy: me.id,
+        });
+        if (beforeQueue) await beforeQueue(created);
+        throw new Error("post-queue failure");
+      });
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("post-queue failure");
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(createdId).toEqual(expect.any(String));
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true]);
+    const rows = await db.select().from(tasks).where(eq(tasks.workspaceId, ws.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe(createdId);
+    expect(rows[0].state).toBe("pending");
+  });
+
+  it("send to agent: a real submit failure after marking draft removes the orphan task and restores the PR ready", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-real-fail",
+      fullName: "acme/draft-real-fail",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-real-fail/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-real-fail", headBranch: "fix-it" }),
+    ]);
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    const { taskQueue } = await import("../workers/task-worker.js");
+    const addSpy = vi.spyOn(taskQueue, "add").mockRejectedValueOnce(new Error("queue down"));
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("queue down");
+    } finally {
+      addSpy.mockRestore();
+    }
+
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true, false]);
+    expect(await db.select().from(tasks).where(eq(tasks.workspaceId, ws.id))).toEqual([]);
+    expect(
+      await db
+        .select()
+        .from(taskPrs)
+        .where(eq(taskPrs.repoUrl, "https://github.com/acme/draft-real-fail")),
+    ).toEqual([]);
+  });
+
+  it("send to agent: keeps the PR draft when the submit failed and another task tracks the PR only in task_prs", async () => {
+    const ws = await insertWorkspace();
+    const otherWs = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-secondary",
+      fullName: "acme/draft-secondary",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-secondary/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-secondary", headBranch: "fix-it" }),
+    ]);
+    const other = await insertTask({
+      workspaceId: otherWs.id,
+      repoUrl: "https://github.com/acme/draft-secondary",
+      state: "running",
+      createdBy: me.id,
+    });
+    await db.insert(taskPrs).values({
+      taskId: other.id,
+      repoUrl: "https://github.com/acme/draft-secondary",
+      number: 9,
+      url,
+      source: "attached",
+    });
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    const spy = vi
+      .spyOn(taskService, "submitTask")
+      .mockRejectedValueOnce(new Error("submit failed"));
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("submit failed");
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true]);
+  });
+
+  it("send to agent: keeps the PR draft when the submit failed and work on the PR is pending in another workspace", async () => {
+    const ws = await insertWorkspace();
+    const otherWs = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-xws",
+      fullName: "acme/draft-xws",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-xws/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-xws", headBranch: "fix-it" }),
+    ]);
+    await insertTask({
+      workspaceId: otherWs.id,
+      repoUrl: "https://github.com/acme/draft-xws",
+      prUrl: url,
+      state: "queued",
+      createdBy: me.id,
+    });
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    const spy = vi
+      .spyOn(taskService, "submitTask")
+      .mockRejectedValueOnce(new Error("submit failed"));
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("submit failed");
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true]);
+    const rows = await db.select().from(tasks).where(eq(tasks.workspaceId, ws.id));
+    expect(rows).toEqual([]);
+  });
+
+  it("send to agent: restores the PR ready when the submit failed and the created task already finished", async () => {
+    const ws = await insertWorkspace();
+    const me = await insertUser({ provider: "github", username: "jon" });
+    await insertRepo({
+      workspaceId: ws.id,
+      repoUrl: "https://github.com/acme/draft-done",
+      fullName: "acme/draft-done",
+      draftGatedReview: true,
+    });
+    const url = "https://github.com/acme/draft-done/pull/9";
+    fetchFacts.mockResolvedValue([
+      facts(url, { repoFullName: "acme/draft-done", headBranch: "fix-it" }),
+    ]);
+    const actor = { userId: me.id, workspaceId: ws.id, isAdmin: false };
+    const spy = vi
+      .spyOn(taskService, "submitTask")
+      .mockImplementationOnce(async (input, _userId, beforeQueue) => {
+        const created = await insertTask({
+          id: input.id,
+          workspaceId: ws.id,
+          repoUrl: "https://github.com/acme/draft-done",
+          prUrl: url,
+          state: "pending",
+          createdBy: me.id,
+        });
+        if (beforeQueue) await beforeQueue(created);
+        await db.update(tasks).set({ state: "completed" }).where(eq(tasks.id, created.id));
+        throw new Error("post-queue failure");
+      });
+    try {
+      await expect(
+        inbox.sendPrToAgent({ prUrl: url, action: "fix_ci", actor, agentType: "claude-code" }),
+      ).rejects.toThrow("post-queue failure");
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(mockSetPullRequestDraft.mock.calls.map(([, , draft]) => draft)).toEqual([true, false]);
+  });
+
   it("send to agent: resumes the owning task after marking its PR draft", async () => {
     const ws = await insertWorkspace();
     const me = await insertUser({ provider: "github", username: "jon" });
@@ -380,4 +580,11 @@ describe("pr-inbox-service", () => {
       inbox.sendPrToAgent({ prUrl: "https://github.com/other/f/pull/1", action: "fix_ci", actor }),
     ).rejects.toMatchObject({ status: 404 });
   });
+});
+
+afterAll(async () => {
+  const { taskQueue } = await import("../workers/task-worker.js");
+  await taskQueue.close();
+  const { getRedisClient } = await import("./event-bus.js");
+  await getRedisClient().quit();
 });

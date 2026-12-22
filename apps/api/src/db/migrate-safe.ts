@@ -15,13 +15,14 @@
  *     one pod runs migrations at a time.
  *
  * It also keeps the views over the runs table (`run-views.ts`) in step with
- * it: they are dropped before each migration and made again after, inside
- * the migration's transaction, so a migration can alter `tasks` freely and
- * the views always carry its columns.
+ * it: one pinned connection holds the session advisory lock and the lock
+ * timeout while every pending migration runs in its own transaction, with
+ * the views dropped and recreated around it. A failure rolls back only the
+ * running migration; the next start resumes after the last committed one.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { sql } from "drizzle-orm";
+import type { Sql } from "postgres";
 import type { Database } from "./client.js";
 import { HAS_RUN_KINDS, RUN_VIEWS_CURRENT, RUN_VIEWS_SQL } from "./run-views.js";
 
@@ -32,6 +33,30 @@ interface MigrationEntry {
 }
 
 const ADVISORY_LOCK_ID = 8_675_309; // arbitrary, unique to optio migrations
+const MIGRATION_LOCK_TIMEOUT = "10s";
+
+/**
+ * Errors meaning the session behind the reserved connection is gone (socket
+ * closed, backend killed). Queries sent to such a connection can crash the
+ * process inside postgres.js, so after one no further query may touch it.
+ */
+const CONNECTION_LOST_CODES = new Set([
+  "CONNECTION_CLOSED",
+  "CONNECTION_DESTROYED",
+  "CONNECT_TIMEOUT",
+  "PROTOCOL_SEQUENCE_TIMEOUT",
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "57P01",
+  "57P02",
+  "57P03",
+]);
+
+function connectionLost(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" && CONNECTION_LOST_CODES.has(code);
+}
 
 /** The items of a view statement's select list, trimmed. */
 function selectList(stmt: string): { list: string[]; from: string } | null {
@@ -85,8 +110,8 @@ export function withoutColumns(stmt: string, missing: string[]): string {
 }
 
 /** The view columns the `tasks` table does not have yet. */
-async function missingRunViewColumns(tx: { execute: Database["execute"] }): Promise<string[]> {
-  const rows = await tx.execute<{ column_name: string }>(sql`
+async function missingRunViewColumns(conn: Sql): Promise<string[]> {
+  const rows = await conn.unsafe<{ column_name: string }[]>(`
     SELECT column_name FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'tasks'`);
   const present = new Set(rows.map((r) => r.column_name));
@@ -95,14 +120,14 @@ async function missingRunViewColumns(tx: { execute: Database["execute"] }): Prom
 }
 
 /** Drop the run views if they are views (before the runs table, `workflow_runs` was a table). */
-const DROP_RUN_VIEWS = sql.raw(`DO $$ BEGIN
+const DROP_RUN_VIEWS = `DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_views WHERE schemaname = current_schema() AND viewname = 'workflow_runs') THEN
     DROP VIEW "workflow_runs";
   END IF;
   IF EXISTS (SELECT 1 FROM pg_views WHERE schemaname = current_schema() AND viewname = 'repo_tasks') THEN
     DROP VIEW "repo_tasks";
   END IF;
-END $$`);
+END $$`;
 
 function readMigrations(migrationsFolder: string): MigrationEntry[] {
   const journalPath = `${migrationsFolder}/meta/_journal.json`;
@@ -125,69 +150,116 @@ function readMigrations(migrationsFolder: string): MigrationEntry[] {
 export async function migrateSafe(db: Database, migrationsFolder: string): Promise<number> {
   const migrations = readMigrations(migrationsFolder);
 
-  // Ensure schema and table exist (same DDL as Drizzle)
-  await db.execute(sql`CREATE SCHEMA IF NOT EXISTS "drizzle"`);
-  await db.execute(sql`
-    CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
-      id SERIAL PRIMARY KEY,
-      hash text NOT NULL,
-      created_at bigint
-    )
-  `);
-
-  // Advisory lock: blocks other pods until we release (session-level, auto-released on disconnect)
-  await db.execute(sql`SELECT pg_advisory_lock(${sql.raw(String(ADVISORY_LOCK_ID))})`);
-
   let applied = 0;
+  // One pinned connection carries the session advisory lock, the lock
+  // timeout and every per-migration transaction; the lock ends with the
+  // connection, so no pool query can land the lock state elsewhere.
+  const conn = await db.$client.reserve();
+  let timeoutSet = false;
+  let locked = false;
+  let dirty = false;
   try {
+    await conn.unsafe(`SET lock_timeout = '${MIGRATION_LOCK_TIMEOUT}'`);
+    timeoutSet = true;
+    await conn.unsafe(`SELECT pg_advisory_lock(${ADVISORY_LOCK_ID})`);
+    locked = true;
+
+    await conn.unsafe(`CREATE SCHEMA IF NOT EXISTS "drizzle"`);
+    await conn.unsafe(`
+      CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations" (
+        id SERIAL PRIMARY KEY,
+        hash text NOT NULL,
+        created_at bigint
+      )
+    `);
+
     // Get ALL applied hashes — not just the last one
-    const rows = await db.execute<{ hash: string }>(
-      sql`SELECT hash FROM "drizzle"."__drizzle_migrations"`,
+    const rows = await conn.unsafe<{ hash: string }[]>(
+      `SELECT hash FROM "drizzle"."__drizzle_migrations"`,
     );
     const appliedHashes = new Set(rows.map((r) => r.hash));
 
     for (const migration of migrations) {
       if (appliedHashes.has(migration.hash)) continue;
 
-      // Apply each missing migration in its own transaction
-      await db.transaction(async (tx) => {
-        await tx.execute(DROP_RUN_VIEWS);
+      await conn.unsafe("BEGIN");
+      try {
+        await conn.unsafe(DROP_RUN_VIEWS);
         for (const stmt of migration.sql) {
           const trimmed = stmt.trim();
-          if (trimmed) await tx.execute(sql.raw(trimmed));
+          if (trimmed) await conn.unsafe(trimmed);
         }
-        const [{ has }] = await tx.execute<{ has: boolean }>(HAS_RUN_KINDS);
+        const [{ has }] = await conn.unsafe<{ has: boolean }[]>(HAS_RUN_KINDS);
         if (has) {
-          await tx.execute(DROP_RUN_VIEWS);
+          await conn.unsafe(DROP_RUN_VIEWS);
           // A fresh install passes through historical migrations before new
           // run columns exist. Keep the intermediate views compatible until
           // the migration adding each column has run.
-          const missing = await missingRunViewColumns(tx);
+          const missing = await missingRunViewColumns(conn);
           for (const stmt of RUN_VIEWS_SQL) {
-            await tx.execute(sql.raw(withoutColumns(stmt, missing)));
+            await conn.unsafe(withoutColumns(stmt, missing));
           }
         }
-        await tx.execute(
-          sql`INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES (${migration.hash}, ${migration.folderMillis})`,
-        );
-      });
+        await conn`INSERT INTO "drizzle"."__drizzle_migrations" ("hash", "created_at") VALUES (${migration.hash}, ${migration.folderMillis})`;
+        await conn.unsafe("COMMIT");
+      } catch (err) {
+        await rollback(err);
+        throw err;
+      }
 
       applied++;
     }
 
     // The views' definition can change without a migration (run-views.ts).
-    const [{ has }] = await db.execute<{ has: boolean }>(HAS_RUN_KINDS);
-    const [{ current }] = has
-      ? await db.execute<{ current: boolean }>(RUN_VIEWS_CURRENT)
+    const [{ has: viewsHave }] = await conn.unsafe<{ has: boolean }[]>(HAS_RUN_KINDS);
+    const [{ current }] = viewsHave
+      ? await conn.unsafe<{ current: boolean }[]>(RUN_VIEWS_CURRENT)
       : [{ current: true }];
     if (!current) {
-      await db.transaction(async (tx) => {
-        await tx.execute(DROP_RUN_VIEWS);
-        for (const stmt of RUN_VIEWS_SQL) await tx.execute(sql.raw(stmt));
-      });
+      await conn.unsafe("BEGIN");
+      try {
+        await conn.unsafe(DROP_RUN_VIEWS);
+        for (const stmt of RUN_VIEWS_SQL) await conn.unsafe(stmt);
+        await conn.unsafe("COMMIT");
+      } catch (err) {
+        await rollback(err);
+        throw err;
+      }
     }
   } finally {
-    await db.execute(sql`SELECT pg_advisory_unlock(${sql.raw(String(ADVISORY_LOCK_ID))})`);
+    // Cleanup runs even after a failed migration so a live connection goes
+    // back without the lock or the timeout. A connection known to be gone,
+    // or whose cleanup fails, is not returned to the pool: the pool
+    // reconnects it on demand, and releasing a dead one poisons it.
+    if (!dirty && locked) {
+      try {
+        await conn.unsafe(`SELECT pg_advisory_unlock(${ADVISORY_LOCK_ID})`);
+      } catch {
+        dirty = true;
+      }
+    }
+    if (!dirty && timeoutSet) {
+      try {
+        await conn.unsafe("RESET lock_timeout");
+      } catch {
+        dirty = true;
+      }
+    }
+    if (!dirty) conn.release();
+  }
+
+  async function rollback(err: unknown): Promise<void> {
+    if (connectionLost(err)) {
+      dirty = true;
+      return;
+    }
+    // The session is alive; a failed ROLLBACK leaves its state unknown, so
+    // the connection must not go back to the pool either.
+    try {
+      await conn.unsafe("ROLLBACK");
+    } catch {
+      dirty = true;
+    }
   }
 
   return applied;

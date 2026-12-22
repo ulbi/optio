@@ -414,6 +414,12 @@ function logDraftGateSkip(entry: {
   logger.warn({ event: "draft_gate.skip", ...entry }, "draft_gate.skip");
 }
 
+function unconfiguredRepoMessage(prUrl: string, repoUrl?: string): string {
+  const parsed = parsePrUrl(prUrl) ?? (repoUrl ? parseRepoUrl(repoUrl, "github") : null);
+  const name = parsed ? `${parsed.owner}/${parsed.repo}` : prUrl;
+  return `Repository ${name} is not configured in Optio. Add it first.`;
+}
+
 async function assertFreshDraftGate(input: {
   repoConfig: Pick<RepoConfigLike, "draftGatedReview" | "gitPlatform"> | null | undefined;
   repoUrl: string;
@@ -432,10 +438,7 @@ async function assertFreshDraftGate(input: {
       prReviewId: input.prReviewId,
       attempt: input.attempt,
     });
-    throw new ReviewGateError(
-      "draft_gate",
-      "Repository is not configured; cannot verify pull request draft status",
-    );
+    throw new ReviewGateError("draft_gate", unconfiguredRepoMessage(input.prUrl, input.repoUrl));
   }
   if (!draftGateActive(input.repoConfig, input.repoUrl)) return;
   let draft: boolean | undefined;
@@ -575,7 +578,14 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
   const { getRepoByUrl } = await import("./repo-service.js");
   const repoConfig = await getRepoByUrl(repoUrl, input.workspaceId);
   if (!repoConfig) {
-    throw new Error(`Repository ${owner}/${repoName} is not configured in Optio. Add it first.`);
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: "repo_not_configured",
+      prUrl: input.prUrl,
+      prReviewId: null,
+      attempt: "launch",
+    });
+    throw new ReviewGateError("draft_gate", unconfiguredRepoMessage(input.prUrl, repoUrl));
   }
 
   const checkScope = (row: { workspaceId: string | null } | undefined) => {
@@ -676,9 +686,7 @@ export async function launchPrReview(input: LaunchPrReviewInput) {
           ? "manual"
           : "auto"
         : origin;
-      const effectiveUserEngaged = gateActive
-        ? fresh.userEngaged || effectiveOrigin === "manual"
-        : fresh.userEngaged || origin === "manual";
+      const effectiveUserEngaged = fresh.userEngaged || effectiveOrigin === "manual";
       if (effectiveOrigin === "auto" && !fresh.userEngaged && !promotingWaitingCi) {
         const limit = resolveMaxAutoRereviews(repoConfig);
         const used = await countRecentAutoRereviews(existing.id, tx);
@@ -868,7 +876,16 @@ export async function enqueueReviewRun(
       const { getRepoByUrl } = await import("./repo-service.js");
       return getRepoByUrl(review.repoUrl, review.workspaceId ?? undefined);
     })());
-  if (!repoConfig) throw new Error(`Repo ${review.repoUrl} is not configured in Optio`);
+  if (!repoConfig) {
+    logDraftGateSkip({
+      reasonCode: "draft_gate",
+      reason: "repo_not_configured",
+      prUrl: review.prUrl,
+      prReviewId: review.id,
+      attempt: `enqueue_${kind}`,
+    });
+    throw new ReviewGateError("draft_gate", unconfiguredRepoMessage(review.prUrl, review.repoUrl));
+  }
 
   // How deep the review goes (the repo's depth, else the workspace's), its
   // test command and turn budget (review-defaults.ts).
@@ -1095,28 +1112,14 @@ export async function enqueueReviewRun(
         }
       }
       const stateBefore = (current?.state ?? review.state) as PrReviewState;
-      if (stateBefore === PrReviewState.REVIEWING) {
+      const inProgressStates: PrReviewState[] =
+        kind === "rereview"
+          ? [PrReviewState.QUEUED, PrReviewState.WAITING_CI, PrReviewState.REVIEWING]
+          : [PrReviewState.REVIEWING];
+      if (inProgressStates.includes(stateBefore)) {
         throw new ReviewGateError("review_in_progress", "PR review is already in progress");
       }
       const [row] = await tx.insert(prReviewRuns).values(values).returning();
-      if (isAutoRereview) {
-        await tx.insert(prReviewEvents).values({
-          prReviewId,
-          runId: row.id,
-          fromState: stateBefore,
-          toState: PrReviewState.REVIEWING,
-          trigger: "auto_rereview_launch",
-        });
-      } else if (isManualRereview) {
-        await tx.insert(prReviewEvents).values({
-          prReviewId,
-          runId: row.id,
-          fromState: stateBefore,
-          toState: PrReviewState.REVIEWING,
-          trigger: "user_rereview",
-          userId: opts.createdBy ?? null,
-        });
-      }
       await tx
         .update(prReviews)
         .set({
@@ -1125,22 +1128,28 @@ export async function enqueueReviewRun(
           updatedAt: new Date(),
         })
         .where(eq(prReviews.id, prReviewId));
+      const trigger = isAutoRereview
+        ? "auto_rereview_launch"
+        : isManualRereview
+          ? "user_rereview"
+          : `launch_${kind}`;
       await tx.insert(prReviewEvents).values({
         prReviewId,
         runId: row.id,
         fromState: stateBefore,
         toState: PrReviewState.REVIEWING,
-        trigger: `launch_${kind}`,
+        trigger,
+        ...(isManualRereview ? { userId: opts.createdBy ?? null } : {}),
       });
-      return { row, fromState: stateBefore };
+      return { row, fromState: stateBefore, trigger };
     });
     run = inserted.row;
     await publishEvent({
       type: "pr_review:state_changed" as never,
       prReviewId,
-      fromState: inserted.fromState as PrReviewState,
+      fromState: inserted.fromState,
       toState: PrReviewState.REVIEWING,
-      trigger: `launch_${kind}`,
+      trigger: inserted.trigger,
       timestamp: new Date().toISOString(),
     }).catch(() => {});
   }

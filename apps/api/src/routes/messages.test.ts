@@ -397,38 +397,35 @@ describe("POST /api/tasks/:id/message", () => {
     expect(mockQueueAdd).not.toHaveBeenCalled();
   });
 
-  it("returns 500 and does not queue the resume when marking the PR draft fails", async () => {
+  it("keeps the PR ready when messaging a running task on an open PR", async () => {
     mockGetTask.mockResolvedValue({
       ...runningClaudeTask,
-      state: "needs_attention",
       repoUrl: "https://github.com/acme/app",
       prUrl: "https://github.com/acme/app/pull/42",
       prNumber: 42,
       settings: {},
-      sessionId: "sess-1",
     });
     mockCanMessageTask.mockResolvedValue(true);
     mockSendMessage.mockResolvedValue({
-      id: "msg-resume-draft-fail",
+      id: "msg-running",
       taskId: "task-1",
       userId: "user-1",
-      content: "please fix",
+      content: "keep going",
       mode: "soft",
       createdAt: new Date("2026-01-01T00:00:00Z"),
       deliveredAt: null,
       ackedAt: null,
     });
-    mockMarkPrDraftBeforeWork.mockRejectedValue(new Error("github down"));
 
     const res = await app.inject({
       method: "POST",
       url: "/api/tasks/task-1/message",
-      payload: { content: "please fix" },
+      payload: { content: "keep going" },
     });
 
-    expect(res.statusCode).toBe(500);
-    expect(mockTransitionTask).not.toHaveBeenCalled();
-    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(202);
+    expect(mockMarkPrDraftBeforeWork).not.toHaveBeenCalled();
+    expect(mockDeliverTaskMessage).toHaveBeenCalled();
   });
 
   it("resumes a stopped non-claude-code task (agent type is irrelevant for resume)", async () => {

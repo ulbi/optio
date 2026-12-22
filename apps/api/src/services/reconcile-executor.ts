@@ -261,9 +261,14 @@ async function applyRepoTransition(
     const draftError = await markDraftBeforeRepoTransition(snapshot);
     if (draftError) return draftError;
   }
-  const casResult = await casUpdate("tasks", id, version, patch);
+  let casAppliedVersion: Date | undefined;
+  const casResult = await casUpdate("tasks", id, version, patch, db, (updatedAt) => {
+    casAppliedVersion = updatedAt;
+  });
   if (casResult === "stale") {
-    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, id);
+    if (draftTarget) {
+      await restorePrReadyIfWorkNotPending(draftTarget, id, { expectedVersion: version });
+    }
     return { status: "stale", reason: "cas_failed_pre_transition" };
   }
 
@@ -274,7 +279,11 @@ async function applyRepoTransition(
     await scheduleBackoffReconcile(snapshot.run.ref, patch.reconcileBackoffUntil);
     return { status: "applied", reason: `transition:${action.to}` };
   } catch (err) {
-    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, id);
+    if (draftTarget) {
+      await restorePrReadyIfWorkNotPending(draftTarget, id, {
+        expectedVersion: casAppliedVersion ?? version,
+      });
+    }
     // StateRaceError means another worker won; treat as stale. So is an
     // invalid transition, a run the retention emptied included
     // (RunPrunedError, services/pruned-run.ts, whose message is its reason).
@@ -504,7 +513,11 @@ async function applyResumeAgent(
     // row that still said "pending" would resume it again on every pass.
     const consumed = action.resumeReason === "ci_failure" ? CI_FAILING : null;
     if (!(await versionStillMatches("tasks", taskId, status.updatedAt, consumed))) {
-      if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, taskId);
+      if (draftTarget) {
+        await restorePrReadyIfWorkNotPending(draftTarget, taskId, {
+          expectedVersion: status.updatedAt,
+        });
+      }
       return { status: "stale", reason: "cas_failed_resume" };
     }
     if (status.state !== TaskState.NEEDS_ATTENTION) {
@@ -525,7 +538,11 @@ async function applyResumeAgent(
         prChecksStatus: status.prChecksStatus,
       }).catch(() => false);
     }
-    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, taskId);
+    if (draftTarget) {
+      await restorePrReadyIfWorkNotPending(draftTarget, taskId, {
+        expectedVersion: status.updatedAt,
+      });
+    }
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("Invalid state transition") || msg.includes("StateRace")) {
       return { status: "stale", reason: msg };
@@ -1006,15 +1023,21 @@ async function casUpdate(
   version: Date,
   patch: Record<string, unknown>,
   executor: Pick<typeof db, "update"> = db,
+  onApplied?: (updatedAt: Date) => void,
 ): Promise<"applied" | "stale"> {
-  const payload = { ...patch, updatedAt: new Date() };
+  const now = new Date();
+  const payload = { ...patch, updatedAt: now };
   if (table === "tasks") {
     const rows = await executor
       .update(tasks)
       .set(payload)
       .where(and(eq(tasks.id, id), updatedAtMatches(tasks.updatedAt, version)))
       .returning({ id: tasks.id });
-    return rows.length > 0 ? "applied" : "stale";
+    if (rows.length > 0) {
+      onApplied?.(now);
+      return "applied";
+    }
+    return "stale";
   }
   if (table === "pr_reviews") {
     const rows = await executor
@@ -1122,7 +1145,11 @@ async function reviewerStillAsksForChanges(
     );
     return { status: "applied", reason: "auto_merge_changes_requested" };
   } catch (err) {
-    if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, snapshot.run.ref.id);
+    if (draftTarget) {
+      await restorePrReadyIfWorkNotPending(draftTarget, snapshot.run.ref.id, {
+        expectedVersion: snapshot.run.status.updatedAt,
+      });
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return { status: "stale", reason: msg };
   }
@@ -1168,7 +1195,11 @@ async function autoMergeNotReady(
       );
       return { status: "applied", reason: "auto_merge_not_ready_needs_attention" };
     } catch (err) {
-      if (draftTarget) await restorePrReadyIfWorkNotPending(draftTarget, run.ref.id);
+      if (draftTarget) {
+        await restorePrReadyIfWorkNotPending(draftTarget, run.ref.id, {
+          expectedVersion: run.status.updatedAt,
+        });
+      }
       const msg = err instanceof Error ? err.message : String(err);
       return { status: "stale", reason: msg };
     }

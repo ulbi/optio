@@ -36,11 +36,13 @@ const createReviewSchema = z
 const gateErrorResponseSchema = z
   .object({
     error: z.string(),
-    reasonCode: z.string(),
+    reasonCode: z.enum(["draft_gate", "auto_rereview_limit", "review_in_progress"]),
   })
   .describe("A review gate rejected the action");
 
-function gateResponse(err: unknown): { error: string; reasonCode: string } | null {
+function gateResponse(
+  err: unknown,
+): { error: string; reasonCode: z.infer<typeof gateErrorResponseSchema>["reasonCode"] } | null {
   if (err instanceof prReviewService.ReviewGateError) {
     return { error: err.message, reasonCode: err.reasonCode };
   }
@@ -502,6 +504,7 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
           400: ErrorResponseSchema,
           403: ErrorResponseSchema,
           404: ErrorResponseSchema,
+          409: gateErrorResponseSchema,
         },
       },
     },
@@ -515,6 +518,15 @@ export async function prReviewRoutes(rawApp: FastifyInstance) {
         });
         reply.status(201).send(result);
       } catch (err: unknown) {
+        const gate = gateResponse(err);
+        if (gate) {
+          logger.warn(
+            { err, prReviewId: req.params.id, reasonCode: gate.reasonCode },
+            "PR review chat rejected by gate",
+          );
+          reply.status(409).send(gate);
+          return;
+        }
         logger.warn({ err, prReviewId: req.params.id }, "Failed to post review chat");
         const forbidden = err instanceof Error && "statusCode" in err && err.statusCode === 403;
         reply

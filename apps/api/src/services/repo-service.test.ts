@@ -257,6 +257,50 @@ describe("repo-service", () => {
       expect(capturedValues.maxAutoRereviews).toBe(4);
     });
 
+    it("applies draftGatedReview and maxAutoRereviews when re-registering an existing repo", async () => {
+      let capturedUpdate: any;
+      (db.insert as any) = vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({
+          onConflictDoUpdate: vi.fn().mockImplementation((arg: any) => {
+            capturedUpdate = arg;
+            return { returning: vi.fn().mockResolvedValue([{ id: "r-1" }]) };
+          }),
+        }),
+      });
+
+      await createRepo({
+        repoUrl: "https://github.com/o/r",
+        fullName: "o/r",
+        workspaceId: "ws-custom",
+        draftGatedReview: true,
+        maxAutoRereviews: 4,
+      });
+
+      expect(capturedUpdate.set.draftGatedReview).toBe(true);
+      expect(capturedUpdate.set.maxAutoRereviews).toBe(4);
+    });
+
+    it("leaves draftGatedReview and maxAutoRereviews untouched when not passed on re-register", async () => {
+      let capturedUpdate: any;
+      (db.insert as any) = vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({
+          onConflictDoUpdate: vi.fn().mockImplementation((arg: any) => {
+            capturedUpdate = arg;
+            return { returning: vi.fn().mockResolvedValue([{ id: "r-1" }]) };
+          }),
+        }),
+      });
+
+      await createRepo({
+        repoUrl: "https://github.com/o/r",
+        fullName: "o/r",
+        workspaceId: "ws-custom",
+      });
+
+      expect(capturedUpdate.set).not.toHaveProperty("draftGatedReview");
+      expect(capturedUpdate.set).not.toHaveProperty("maxAutoRereviews");
+    });
+
     it("uses provided workspaceId", async () => {
       let capturedValues: any;
       (db.insert as any) = vi.fn().mockReturnValue({

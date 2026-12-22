@@ -17,7 +17,6 @@
  * remakes them at boot when this file's definition changed.
  */
 import { createHash } from "node:crypto";
-import { sql } from "drizzle-orm";
 
 const VIEWS = [
   `CREATE VIEW "repo_tasks" AS
@@ -51,14 +50,14 @@ export const RUN_VIEWS_MARKER = `optio-run-views:${createHash("sha256")
 export const RUN_VIEWS_SQL = [...VIEWS, `COMMENT ON VIEW "workflow_runs" IS '${RUN_VIEWS_MARKER}'`];
 
 /** Whether the database's views are this code's (false when they're missing or older). */
-export const RUN_VIEWS_CURRENT = sql`
+export const RUN_VIEWS_CURRENT = `
   SELECT COALESCE(
-    obj_description(to_regclass('workflow_runs'), 'pg_class') = ${RUN_VIEWS_MARKER},
+    obj_description(to_regclass('workflow_runs'), 'pg_class') = '${RUN_VIEWS_MARKER}',
     false
   ) AS "current"`;
 
 /** The runs table has its views once `tasks.kind` exists (the phase 3 migration). */
-export const HAS_RUN_KINDS = sql`
+export const HAS_RUN_KINDS = `
   SELECT EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'kind'

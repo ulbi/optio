@@ -192,39 +192,80 @@ merging.
 implementation and review across two Optio deployments. The implementation
 instance (A) owns tasks; the review instance (R) owns PR reviews. Each has its
 own database; GitHub is their only shared interface, and the PR's draft state is
-the only signal A sends to R. With the switch off, both instances behave as
-before. The round limits below apply regardless of the switch.
+the only signal A sends to R. With the switch off, draft toggling is inactive
+on both instances; the round limits and the single-active-run guard below still
+apply.
 
 ### Implementation instance (A)
 
 - The agent opens the first PR only when implementation is complete, as a draft
   (`DRAFT_UNTIL_READY`).
 - A sets `draft=false` when a task enters `pr_opened` after a run that ended
-  without error, and on `existing_pr_detected` without an agent run.
+  without error, and on `existing_pr_detected` without an agent run. The ready
+  flip is skipped while any other task tracks the PR in a pending state
+  (`pending`, `waiting_on_deps`, `queued`, `provisioning`, `running`,
+  `needs_attention`) through `tasks.pr_url` or `task_prs`, across workspaces;
+  the PR then stays a draft.
 - Before a task leaves `pr_opened` (changes requested, failed CI, merge
   conflict) or resumes with an open PR in any other way (`controlTask`,
   `sendPrToAgent`, message resume, Slack and bulk retry, `forceRedoTask`), A sets
   `draft=true`. The flip happens before the state transition.
+- `sendPrToAgent` removes the task row it created when submission fails before
+  or during queueing (task events and PR links included). If the failed submit
+  had already flipped the PR to draft and no pending work tracks the PR, the
+  ready flip restores it; pending work keeps the PR a draft.
 - Work (commits and pushes) occurs only while no PR exists or the PR is a draft.
   R never writes the draft state.
 - A failed draft flip prevents the transition: reconciler paths retry on the
   next reconcile, API paths return the error to the caller. A failed ready flip
   leaves the task in `pr_opened`, retries a bounded number of times and leaves
-  the PR a draft for a person to mark ready.
+  the PR a draft for a person to mark ready. A process crash between the
+  transition and the ready flip has the same outcome: the PR stays a draft.
 - While `cautiousMode` is active (repository setting or task override), A never
   sets `draft=false`.
 
 ### Review instance (R)
 
 - R starts a review only for a PR with `draft=false`, and never while a run is
-  active (`queued`, `waiting_ci`, `reviewing`). Per PR at most one active review
-  run and one active `pr_reviews` row exist.
-- The check sits at the two launch chokepoints, `launchPrReview` and
-  `reReview`, covering every start path: sweep launches, reconciler decisions,
-  requeue and relaunch, the manual review route, the MCP controller and the
-  `pr_review` trigger. A blocked launch carries the reason code `draft_gate`; a
-  manual re-review of a draft PR returns 409.
-- Unknown or unreadable PR state fails closed: no review starts.
+  active (`queued`, `reviewing`). `waiting_ci` is not an active run: a launch
+  through `launchPrReview` continues the same review and records `user_relaunch`
+  for a person or `auto_promote_waiting_ci` for an automatic launch; the
+  reconciler's promote path records `launch_initial`. None of these consumes
+  automatic re-review budget. The re-review enqueue path (`enqueueReviewRun`
+  with kind `rereview`, `reReview`) refuses `waiting_ci` with
+  `review_in_progress`. Per PR at most one active review run and one active
+  `pr_reviews` row exist.
+- The check sits at the launch chokepoints (`launchPrReview`, `enqueueReviewRun`,
+  `reReview` and the reconciler requeue/relaunch paths), covering every start
+  path: sweep launches, reconciler decisions, requeue and relaunch, the manual
+  review route, review chat, the MCP controller and the `pr_review` trigger. A
+  launch blocked by the gate answers HTTP 409 with `{ error, reasonCode }`,
+  reason code `draft_gate`, `auto_rereview_limit` or `review_in_progress`. A
+  repository that is not configured fails closed with `draft_gate` 409 even
+  when the switch is off, because the draft state cannot be verified without
+  repository configuration; the message names the repository
+  (`Repository <owner>/<repo> is not configured in Optio. Add it first.`). The
+  MCP controller checks repository membership first: review creation for an
+  unconfigured repository answers its own 404 (`Repository not found in this
+workspace`). Gate blocks from other controller review tools are returned as
+  tool results with `{ error, reasonCode, status: 409 }`, not as HTTP errors,
+  and controller chat on an unfinished review returns its own wait error (409).
+- Review chat on a review that has not finished keeps its existing 400; when
+  the gate is active and the PR is a draft, the 409 `draft_gate` takes
+  precedence.
+- A scheduled `pr_review` trigger fires as an automatic re-review: it consumes
+  `maxAutoRereviews` on a review no person has taken over, while a manual or
+  engaged review launches without consuming the limit. When the gate rejects a
+  trigger firing (`draft_gate`, `auto_rereview_limit`, `review_in_progress`),
+  the dispatcher logs `Trigger target review_gate:<reason>, skipping` with the
+  trigger id and returns no run, so the scheduler does not fail the firing. A
+  transient gate read failure is rethrown instead of skipped, so durable
+  trigger delivery retries the firing. Automatic paths without an HTTP caller
+  (reconciler, sweep, trigger) log the skip with its reason code. A manual re-review, submit, relaunch, or an
+  applied cancel resets the counter; the cancel event is written when the
+  reconciler applies the cancel, so the reset is eventual, not immediate.
+- Unknown or unreadable PR state fails closed while the gate is active: no
+  review starts. With the switch off, no PR state is read for the gate.
 - The submit gate re-reads `pr.draft` before an automatic verdict is posted
   (`on_pr_post`). If the PR became a draft during the review, the verdict is not
   posted and stays in R. A running review is not cancelled or paused by a draft
@@ -240,11 +281,13 @@ before. The round limits below apply regardless of the switch.
 - `maxAutoResumes` counts every automatic resume of a task: failed CI, merge
   conflict and review changes requested. On reaching the limit, A moves the task
   to `needs_attention` for a person.
-- `maxAutoRereviews` counts per PR since the last manual action: a manual
-  relaunch resets the counter, and infrastructure relaunches (`auto_relaunch*`)
-  count. On reaching the limit, R starts no further review and the review stays
-  `stale` or `ready` for a person. A launch blocked by the draft gate writes no
-  event and does not consume the limit.
+- `maxAutoRereviews` counts per PR since the last manual action (a manual
+  re-review, submit, relaunch or an applied cancel resets the counter, the
+  latter eventual — the `user_cancel` event lands when the reconciler applies
+  the cancel), and infrastructure relaunches (`auto_relaunch*`) count. On
+  reaching the limit, R starts no further review and the review stays `stale`
+  or `ready` for a person. A launch blocked by the draft gate writes no event
+  and does not consume the limit.
 
 ### Prerequisites per repository
 
@@ -260,13 +303,31 @@ Required for a repository with `draftGatedReview: true`:
 - CI must run on draft PRs, since neither instance otherwise observes the
   current state.
 - `cautiousMode` takes precedence when both are set at repository or task
-  level: the PR stays a draft and no `draft=false` occurs. The UI warns on save
-  when both are set.
+  level: the PR stays a draft and no `draft=false` occurs. The repository
+  settings page warns when both are set on the repository; a task-level
+  cautious override is not visible there.
 - The switch is set for the same repository on both instances. One-sided
   activation is invalid: A without R toggles without gating, R without A skips
   drafts that never become `draft=false`.
 - Marking a PR ready for review asks GitHub for code-owner reviews again, so
   each ready flip notifies code owners and human reviewers.
+- The schema migration (`draft_gated_review` boolean not null default `false`,
+  `max_auto_rereviews` nullable integer) runs at API boot on one pinned
+  connection that holds a session-scoped migration advisory lock and sets a
+  10-second `lock_timeout` for its whole run — bounding advisory-lock
+  acquisition, the run view drop and the lock waits of every migration
+  statement; statement runtimes themselves are not bounded. Each pending
+  migration runs in its own transaction on that connection, with the run
+  views dropped before and recreated after it (once the runs table has its
+  kind column) and the migration's hash inserted in the same transaction.
+  While another session holds a conflicting lock (migration advisory lock,
+  run view or `repos`), boot waits on it; when a wait exceeds the timeout,
+  the wait fails, the running migration's transaction rolls back if it had
+  begun, and the process exits. The next start resumes after the last
+  committed migration. Existing rows get `false` / null without a backfill.
+- The repository settings page states the two-instance roles and that Cautious
+  Mode takes precedence: while it is on, A never marks a PR ready and the PR
+  stays a draft.
 
 ### Accepted residual risks
 
@@ -279,12 +340,49 @@ Required for a repository with `draftGatedReview: true`:
 - A running review (`reviewing`) is not cancelled or paused on a draft flip; the
   submit gate only prevents the post.
 - PR replacement by the agent (old PR closed, a new one opened) is not covered.
+- A failed-work restore with a version mismatch (the task changed since the
+  snapshot) or with work still pending skips the ready flip: the PR stays a
+  draft until a person marks it ready. Fail-closed by design, but with no
+  automatic follow-up.
+- A run that ends with a non-zero exit does not flip the PR ready; it stays a
+  draft for a person.
+- A task restored from `needs_attention` keeps the PR a draft until it reaches
+  `pr_opened` after a clean run.
+- Orphan-task cleanup on a failed `submitTask` runs in one transaction under a
+  row lock and only deletes a task still in `pending` or `queued`, including
+  its events, comments and PR links. A task that already advanced is left
+  untouched. If cleanup fails, the failure is logged and the original submit
+  error is returned; the row can remain and the PR stays a draft because the
+  task counts as pending work.
+- Pending-work detection for the ready flip reads the instance's own database;
+  a pending task tracking the PR only on the other instance's database is not
+  seen.
+- Pending-work detection covers all workspaces for a PR URL. A task in another
+  workspace that tracks the same PR keeps it a draft; task creation and PR
+  attachment do not verify that the repository belongs to the caller's
+  workspace, so another workspace can hold a PR draft by creating such a task.
+- A review launch for a repository not configured in R fails closed with
+  `draft_gate` even when `draftGatedReview` is off; repositories must be
+  registered in both instances.
 - There is no liveness or acknowledgement mechanism between the instances. On a
   reached limit or a failed instance, the existing states (`needs_attention` on
   A, `stale` or `ready` on R) show the standstill.
 - Local runs are not covered; the stack uses none.
 - GitLab and CodeCommit have no draft support for this flow; their platform
   implementations are no-ops and the switch has no effect there.
+- Any session holding a conflicting lock — a second replica's migration run,
+  a long query or maintenance on `repos` or the run views — makes boot exit
+  after the 10-second lock timeout and retry on its next start; it
+  crash-loops until the lock is released. Earlier releases waited on such a
+  lock without a bound. The chart deploys the API with `Recreate` and one
+  replica.
+- A failure or crash rolls back only the migration that was running;
+  migrations committed earlier in the same boot stay applied and hashed, and
+  the next start resumes after the last committed one. A migration file that
+  adds an enum value and uses it in the same file still fails: PostgreSQL
+  rejects using a value the transaction that adds it has not committed;
+  splitting it across two migration files works because each commits
+  separately.
 
 ## Where the data comes from
 

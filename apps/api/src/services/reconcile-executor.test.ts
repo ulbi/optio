@@ -530,11 +530,13 @@ describe("reconcile-executor", () => {
           prUrl: "https://github.com/acme/repo/pull/42",
         }),
         "task-1",
+        { expectedVersion: BASE_VERSION },
       );
     });
 
     it("restores the PR to ready when transitionTask loses a state race after the draft flip", async () => {
-      mockDbUpdate.mockReturnValue(chainable([{ id: "task-1" }]));
+      const chain = chainable([{ id: "task-1" }]);
+      mockDbUpdate.mockReturnValue(chain);
       mockMarkPrDraftBeforeWork.mockResolvedValueOnce(undefined);
       mockRestorePrReadyIfWorkNotPending.mockResolvedValueOnce(undefined);
       mockTransitionTask.mockRejectedValueOnce(new Error("StateRaceError: queued -> running"));
@@ -555,9 +557,13 @@ describe("reconcile-executor", () => {
       );
 
       expect(outcome.status).toBe("stale");
+      const newVersion = (chain.set as ReturnType<typeof vi.fn>).mock.calls[0][0].updatedAt;
+      expect(newVersion).toBeInstanceOf(Date);
+      expect(newVersion).not.toEqual(BASE_VERSION);
       expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
         expect.objectContaining({ taskId: "task-1" }),
         "task-1",
+        { expectedVersion: newVersion },
       );
     });
 
@@ -1009,6 +1015,7 @@ describe("reconcile-executor", () => {
           prUrl: "https://github.com/acme/repo/pull/42",
         }),
         "task-1",
+        { expectedVersion: snap.run.status.updatedAt },
       );
     });
 
@@ -1306,6 +1313,7 @@ describe("reconcile-executor", () => {
             prUrl: "https://gitlab.com/acme/repo/-/merge_requests/42",
           }),
           "task-1",
+          { expectedVersion: BASE_VERSION },
         );
       });
 
@@ -1462,9 +1470,13 @@ describe("reconcile-executor", () => {
       );
 
       expect(outcome.status).toBe("stale");
+      expect(chain.set).not.toHaveBeenCalledWith(
+        expect.objectContaining({ updatedAt: expect.any(Date) }),
+      );
       expect(mockRestorePrReadyIfWorkNotPending).toHaveBeenCalledWith(
         expect.objectContaining({ taskId: "task-1" }),
         "task-1",
+        { expectedVersion: BASE_VERSION },
       );
     });
 

@@ -2,10 +2,18 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { prReviewEvents, prReviewRuns, prReviews, repos, users } from "../db/schema.js";
+import {
+  prReviewEvents,
+  prReviewRuns,
+  prReviews,
+  repos,
+  users,
+  workflowTriggers,
+} from "../db/schema.js";
 import { insertRepo, insertWorkflowTrigger } from "../test-utils/integration/fixtures.js";
 import { logger } from "../logger.js";
 import {
+  assertDraftGateForReview,
   countRecentAutoRereviews,
   enqueueReviewRun,
   launchPrReview,
@@ -19,6 +27,10 @@ import { buildWorldSnapshot } from "./reconcile-snapshot.js";
 import { sweepExternalPrs } from "../workers/external-pr-review-worker.js";
 import { fireTrigger } from "./trigger-dispatch.js";
 import { controlControllerReview, createControllerReview } from "./controller-reviews.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createControllerMcp } from "./controller-mcp.js";
+import type { ControllerPrincipal } from "./controller-auth.js";
 
 type PrFixture = {
   url: string;
@@ -68,8 +80,13 @@ vi.mock("./git-token-service.js", async (importOriginal) => ({
 
 const warnSpy = vi.spyOn(logger, "warn");
 
+let seq = 1;
+const nextSlug = (base: string) => `${base}-${seq++}`;
+let prSeq = 1;
+const nextPrNumber = () => 1000 + prSeq++;
+
 function addPr(repoUrl: string, overrides: Partial<PrFixture> = {}): PrFixture {
-  const number = overrides.number ?? Math.floor(Math.random() * 900000) + 1000;
+  const number = overrides.number ?? nextPrNumber();
   const pr: PrFixture = {
     url: `${repoUrl}/pull/${number}`,
     number,
@@ -88,7 +105,7 @@ async function seedReview(
   repo: { repoUrl: string; fullName: string },
   values: Partial<typeof prReviews.$inferInsert> = {},
 ) {
-  const prNumber = values.prNumber ?? Math.floor(Math.random() * 900000) + 1000;
+  const prNumber = values.prNumber ?? nextPrNumber();
   const [row] = await db
     .insert(prReviews)
     .values({
@@ -136,9 +153,11 @@ beforeEach(() => {
 
 afterEach(async () => {
   await db.update(repos).set({ externalReviewMode: "off" }).where(eq(repos.reviewEnabled, true));
+  vi.unstubAllEnvs();
 });
 
 afterAll(async () => {
+  vi.unstubAllEnvs();
   const { prReviewRunQueue } = await import("../workers/pr-review-worker.js");
   await prReviewRunQueue.close();
   const { reconcileQueue } = await import("./reconcile-queue.js");
@@ -202,7 +221,7 @@ describe("WP 3.1 launchPrReview draft gate", () => {
   });
 
   it("allows a draft when the repo is not on GitHub", async () => {
-    const url = `https://gitlab.com/it-org/gl-${Date.now()}/repo`;
+    const url = `https://gitlab.com/${nextSlug("it-org")}/repo`;
     const repo = await insertRepo({
       repoUrl: url,
       fullName: "it-org/repo",
@@ -261,7 +280,7 @@ describe("review launch concurrency and manual origin", () => {
     expect(after.state).toBe("queued");
   });
 
-  it("a manual launch on an existing auto review switches it to manual and engaged", async () => {
+  it("a manual launch on an existing auto review marks it engaged even with the flag off", async () => {
     const repo = await insertRepo({ draftGatedReview: false });
     const pr = addPr(repo.repoUrl, { draft: false });
     const review = await seedReview(repo, {
@@ -277,6 +296,139 @@ describe("review launch concurrency and manual origin", () => {
     expect(result.review.userEngaged).toBe(true);
     expect(await runsOf(review.id)).toHaveLength(1);
   });
+
+  it("a manual launch on an existing auto review with draft gate on switches it to manual and engaged", async () => {
+    const repo = await insertRepo({ draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+
+    const result = await launchPrReview({ prUrl: pr.url });
+    expect(result.review.origin).toBe("manual");
+    expect(result.review.userEngaged).toBe(true);
+    expect(await runsOf(review.id)).toHaveLength(1);
+  });
+
+  it("fails closed when the review's repository is not configured", async () => {
+    const owner = nextSlug("it-org");
+    const repoUrl = `https://github.com/${owner}/missing`;
+    const [review] = await db
+      .insert(prReviews)
+      .values({
+        repoUrl,
+        repoOwner: owner,
+        repoName: "missing",
+        prUrl: `${repoUrl}/pull/1`,
+        prNumber: 1,
+        headSha: "abc123",
+        state: "ready",
+        origin: "auto",
+      })
+      .returning();
+
+    await expect(assertDraftGateForReview(review.id, "missing_repo")).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      message: expect.stringContaining(`${owner}/missing is not configured in Optio`),
+    });
+  });
+
+  it("fails closed with a gate error when launching for an unconfigured repository", async () => {
+    const owner = nextSlug("it-org");
+    const repoUrl = `https://github.com/${owner}/launch-missing`;
+    const prUrl = `${repoUrl}/pull/1`;
+
+    await expect(launchPrReview({ prUrl, origin: "auto" })).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      message: expect.stringContaining(`${owner}/launch-missing is not configured in Optio`),
+    });
+    expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, prUrl))).toHaveLength(0);
+    expect(gateLog("draft_gate", prUrl, null)).toBe(true);
+  });
+
+  it("fails closed with a gate error when enqueueing for an unconfigured repository", async () => {
+    const owner = nextSlug("it-org");
+    const repoUrl = `https://github.com/${owner}/enqueue-missing`;
+    const [review] = await db
+      .insert(prReviews)
+      .values({
+        repoUrl,
+        repoOwner: owner,
+        repoName: "enqueue-missing",
+        prUrl: `${repoUrl}/pull/1`,
+        prNumber: 1,
+        headSha: "abc123",
+        state: "ready",
+        origin: "auto",
+      })
+      .returning();
+
+    await expect(enqueueReviewRun(review.id, "rereview", {})).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      message: expect.stringContaining(`${owner}/enqueue-missing is not configured in Optio`),
+    });
+    const [after] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
+    expect(after.state).toBe("ready");
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(gateLog("draft_gate", review.prUrl, review.id)).toBe(true);
+  });
+
+  it("fails closed at reReview for an unconfigured repository", async () => {
+    const owner = nextSlug("it-org");
+    const repoUrl = `https://github.com/${owner}/rereview-missing`;
+    const [review] = await db
+      .insert(prReviews)
+      .values({
+        repoUrl,
+        repoOwner: owner,
+        repoName: "rereview-missing",
+        prUrl: `${repoUrl}/pull/1`,
+        prNumber: 1,
+        headSha: "abc123",
+        state: "ready",
+        origin: "auto",
+      })
+      .returning();
+
+    await expect(reReview(review.id)).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      message: expect.stringContaining(`${owner}/rereview-missing is not configured in Optio`),
+    });
+    const [after] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
+    expect(after.state).toBe("ready");
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(gateLog("draft_gate", review.prUrl, review.id)).toBe(true);
+  });
+
+  it.each(["queued", "waiting_ci"] as const)(
+    "rejects a manual re-review while the review is %s",
+    async (state) => {
+      const repo = await insertRepo({ draftGatedReview: false });
+      const pr = addPr(repo.repoUrl, { draft: false });
+      const review = await seedReview(repo, {
+        prUrl: pr.url,
+        prNumber: pr.number,
+        state,
+        origin: "manual",
+        userEngaged: true,
+      });
+
+      await expect(
+        reReview(review.id, undefined, undefined, { manual: true }),
+      ).rejects.toMatchObject({ reasonCode: "review_in_progress", statusCode: 409 });
+      expect(await runsOf(review.id)).toHaveLength(0);
+      const [after] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
+      expect(after.state).toBe(state);
+    },
+  );
 
   it("does not auto-relaunch a manual review or consume the auto limit", async () => {
     const repo = await insertRepo({
@@ -432,6 +584,77 @@ describe("WP 3.1/3.2 enqueueReviewRun chokepoint and reReview", () => {
     expect(gateLog("draft_gate", pr.url, review.id)).toBe(true);
   });
 
+  it("fails closed at enqueue when the PR cannot be read", async () => {
+    const repo = await insertRepo({ draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+
+    outside.failPrRead = true;
+
+    await expect(enqueueReviewRun(review.id, "rereview", {})).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      transient: true,
+      message: "Could not verify whether the pull request is a draft",
+    });
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(gateLog("draft_gate", pr.url, review.id)).toBe(true);
+  });
+
+  it("fails closed at chat enqueue when the PR cannot be read", async () => {
+    const repo = await insertRepo({ draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+
+    outside.failPrRead = true;
+
+    await expect(
+      enqueueReviewRun(review.id, "chat", { prompt: "explain this hunk" }),
+    ).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      transient: true,
+      message: "Could not verify whether the pull request is a draft",
+    });
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(gateLog("draft_gate", pr.url, review.id)).toBe(true);
+  });
+
+  it("fails closed at reReview when the PR cannot be read", async () => {
+    const repo = await insertRepo({ draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+
+    outside.failPrRead = true;
+
+    await expect(reReview(review.id)).rejects.toMatchObject({
+      reasonCode: "draft_gate",
+      statusCode: 409,
+      transient: true,
+      message: "Could not verify whether the pull request is a draft",
+    });
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(gateLog("draft_gate", pr.url, review.id)).toBe(true);
+  });
+
   it("records an auto rereview event and enforces the limit at enqueue", async () => {
     const repo = await insertRepo({ draftGatedReview: true, maxAutoRereviews: 1 });
     const pr = addPr(repo.repoUrl, { draft: false });
@@ -498,8 +721,117 @@ describe("WP 3.1/3.2 enqueueReviewRun chokepoint and reReview", () => {
     expect(result.run.kind).toBe("rereview");
     expect(result.review.origin).toBe("manual");
     expect(result.review.userEngaged).toBe(true);
+    expect(await countRecentAutoRereviews(review.id)).toBe(0);
     const events = await eventsOf(review.id);
     expect(events.some((e) => e.trigger === "user_rereview")).toBe(true);
+  });
+
+  it("a user_submit event resets the automatic counter", async () => {
+    const repo = await insertRepo({ draftGatedReview: false, maxAutoRereviews: 1 });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+    const base = new Date();
+    await db.insert(prReviewEvents).values([
+      {
+        prReviewId: review.id,
+        toState: "reviewing",
+        trigger: "auto_rereview_launch",
+        createdAt: new Date(base.getTime() - 20_000),
+      },
+      {
+        prReviewId: review.id,
+        toState: "submitted",
+        trigger: "user_submit",
+        createdAt: new Date(base.getTime() - 10_000),
+      },
+    ]);
+
+    expect(await countRecentAutoRereviews(review.id)).toBe(0);
+  });
+
+  it("a user_relaunch event resets the automatic counter", async () => {
+    const repo = await insertRepo({ draftGatedReview: false, maxAutoRereviews: 1 });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+    const base = new Date();
+    await db.insert(prReviewEvents).values([
+      {
+        prReviewId: review.id,
+        toState: "reviewing",
+        trigger: "auto_rereview_launch",
+        createdAt: new Date(base.getTime() - 20_000),
+      },
+      {
+        prReviewId: review.id,
+        toState: "reviewing",
+        trigger: "user_relaunch",
+        createdAt: new Date(base.getTime() - 10_000),
+      },
+    ]);
+
+    expect(await countRecentAutoRereviews(review.id)).toBe(0);
+  });
+
+  it("manual rereview resets the counter for later automatic attempts", async () => {
+    const repo = await insertRepo({ draftGatedReview: false, maxAutoRereviews: 1 });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+      userEngaged: false,
+    });
+    await db.insert(prReviewEvents).values([
+      {
+        prReviewId: review.id,
+        toState: "reviewing",
+        trigger: "auto_rereview_launch",
+      },
+    ]);
+    expect(await countRecentAutoRereviews(review.id)).toBe(1);
+
+    const manual = await reReview(review.id, undefined, undefined, { manual: true });
+    expect(manual.run.kind).toBe("rereview");
+    expect(await countRecentAutoRereviews(review.id)).toBe(0);
+
+    await db
+      .update(prReviews)
+      .set({ state: "ready", origin: "auto", userEngaged: false })
+      .where(eq(prReviews.id, review.id));
+    const afterManual = await enqueueReviewRun(review.id, "rereview", {});
+    expect(afterManual.kind).toBe("rereview");
+    expect(await countRecentAutoRereviews(review.id)).toBe(1);
+
+    await db.update(prReviews).set({ state: "ready" }).where(eq(prReviews.id, review.id));
+    await expect(enqueueReviewRun(review.id, "rereview", {})).rejects.toMatchObject({
+      reasonCode: "auto_rereview_limit",
+    });
+    expect(await countRecentAutoRereviews(review.id)).toBe(1);
+
+    await db.insert(prReviewEvents).values([
+      {
+        prReviewId: review.id,
+        toState: "ready",
+        trigger: "user_cancel",
+      },
+    ]);
+    expect(await countRecentAutoRereviews(review.id)).toBe(0);
+    const afterReset = await enqueueReviewRun(review.id, "rereview", {});
+    expect(afterReset.kind).toBe("rereview");
+    expect(await countRecentAutoRereviews(review.id)).toBe(1);
   });
 });
 
@@ -534,6 +866,49 @@ describe("WP 3.1 sweep external PR worker through the chokepoint", () => {
     const [review] = await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url));
     expect(review).toBeTruthy();
     expect(await runsOf(review.id)).toHaveLength(1);
+  });
+
+  it("skips a draft PR through the skipDrafts filter when the flag is on", async () => {
+    const repo = await insertRepo({
+      draftGatedReview: true,
+      reviewEnabled: true,
+      externalReviewMode: "on_pr_post",
+      externalReviewFilters: { skipDrafts: true },
+    });
+    const pr = addPr(repo.repoUrl, { draft: true });
+
+    await sweepExternalPrs();
+
+    expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url))).toHaveLength(0);
+    expect(gateLog("draft_gate", pr.url, null)).toBe(false);
+  });
+
+  it("skips a draft PR through the skipDrafts filter when the flag is off", async () => {
+    const repo = await insertRepo({
+      draftGatedReview: false,
+      reviewEnabled: true,
+      externalReviewMode: "on_pr_post",
+      externalReviewFilters: { skipDrafts: true },
+    });
+    const pr = addPr(repo.repoUrl, { draft: true });
+
+    await sweepExternalPrs();
+
+    expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url))).toHaveLength(0);
+  });
+
+  it("treats a missing draft flag as a draft for skipDrafts when the flag is on", async () => {
+    const repo = await insertRepo({
+      draftGatedReview: true,
+      reviewEnabled: true,
+      externalReviewMode: "on_pr_post",
+      externalReviewFilters: { skipDrafts: true },
+    });
+    const pr = addPr(repo.repoUrl, { draft: undefined });
+
+    await sweepExternalPrs();
+
+    expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url))).toHaveLength(0);
   });
 
   it("does not relaunch an existing review when new commits land on a draft", async () => {
@@ -817,7 +1192,7 @@ describe("WP 3.1 controller and trigger callers", () => {
     const workspace = await import("../db/schema.js").then(async ({ workspaces }) => {
       const [ws] = await db
         .insert(workspaces)
-        .values({ name: "it", slug: `it-${Date.now()}` })
+        .values({ name: "it", slug: nextSlug("it") })
         .returning();
       return ws;
     });
@@ -841,11 +1216,74 @@ describe("WP 3.1 controller and trigger callers", () => {
     expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url))).toHaveLength(0);
   });
 
+  it("MCP create_review surfaces the review gate reason code to the caller", async () => {
+    vi.stubEnv("OPTIO_AUTH_DISABLED", "false");
+    const workspace = await import("../db/schema.js").then(async ({ workspaces }) => {
+      const [ws] = await db
+        .insert(workspaces)
+        .values({ name: "it", slug: nextSlug("it") })
+        .returning();
+      return ws;
+    });
+    const [actorUser] = await db
+      .insert(users)
+      .values({
+        provider: "github",
+        externalId: randomUUID(),
+        email: `${randomUUID()}@test.invalid`,
+        displayName: "It",
+      })
+      .returning();
+    await import("../db/schema.js").then(({ workspaceMembers }) =>
+      db.insert(workspaceMembers).values({
+        workspaceId: workspace.id,
+        userId: actorUser.id,
+        role: "admin",
+      }),
+    );
+    const repo = await insertRepo({ workspaceId: workspace.id, draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: true });
+    const principal: ControllerPrincipal = {
+      actor: {
+        workspaceId: workspace.id,
+        userId: actorUser.id,
+        isAdmin: false,
+      },
+      access: "manage",
+      name: "It",
+    };
+    const server = createControllerMcp(principal);
+    const client = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    try {
+      const result = await client.callTool({
+        name: "optio_create_review",
+        arguments: { prUrl: pr.url },
+      });
+      expect(result.isError).toBe(true);
+      const payload = JSON.parse((result.content as Array<{ text: string }>)[0].text) as Record<
+        string,
+        unknown
+      >;
+      expect(payload).toEqual({
+        error: `draft_gate: Pull request is a draft; reviews are draft-gated`,
+        reasonCode: "draft_gate",
+        status: 409,
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+    expect(await db.select().from(prReviews).where(eq(prReviews.prUrl, pr.url))).toHaveLength(0);
+  });
+
   it("controller re-review is manual and succeeds at the auto limit", async () => {
     const workspace = await import("../db/schema.js").then(async ({ workspaces }) => {
       const [ws] = await db
         .insert(workspaces)
-        .values({ name: "it", slug: `it-${Date.now()}-r` })
+        .values({ name: "it", slug: nextSlug("it-r") })
         .returning();
       return ws;
     });
@@ -906,7 +1344,7 @@ describe("WP 3.1 controller and trigger callers", () => {
     const workspace = await import("../db/schema.js").then(async ({ workspaces }) => {
       const [ws] = await db
         .insert(workspaces)
-        .values({ name: "it", slug: `it-${Date.now()}-d` })
+        .values({ name: "it", slug: nextSlug("it-d") })
         .returning();
       return ws;
     });
@@ -965,10 +1403,49 @@ describe("WP 3.1 controller and trigger callers", () => {
       config: {},
     });
 
+    const result = await fireTrigger(trigger, { source: "schedule" });
+    expect(result).toBeNull();
+    expect(await runsOf(review.id)).toHaveLength(0);
+    expect(
+      warnSpy.mock.calls.some(
+        ([obj, msg]) =>
+          msg === "Trigger target review_gate:draft_gate, skipping" &&
+          (obj as Record<string, unknown> | undefined)?.triggerId === trigger.id,
+      ),
+    ).toBe(true);
+    const [stored] = await db
+      .select()
+      .from(workflowTriggers)
+      .where(eq(workflowTriggers.id, trigger.id));
+    expect(stored.lastFiredAt).toBeNull();
+  });
+
+  it("trigger dispatch rethrows transient gate read failures instead of skipping", async () => {
+    const repo = await insertRepo({ draftGatedReview: true });
+    const pr = addPr(repo.repoUrl, { draft: false });
+    const review = await seedReview(repo, {
+      prUrl: pr.url,
+      prNumber: pr.number,
+      state: "ready",
+      origin: "auto",
+    });
+    const trigger = await insertWorkflowTrigger(review.id, {
+      targetType: "pr_review",
+      type: "schedule",
+      config: {},
+    });
+    outside.failPrRead = true;
+
     await expect(fireTrigger(trigger, { source: "schedule" })).rejects.toMatchObject({
       reasonCode: "draft_gate",
+      transient: true,
     });
     expect(await runsOf(review.id)).toHaveLength(0);
+    expect(
+      warnSpy.mock.calls.some(
+        ([, msg]) => typeof msg === "string" && msg.startsWith("Trigger target review_gate:"),
+      ),
+    ).toBe(false);
   });
 
   it("scheduled trigger re-review is automatic and respects the auto limit", async () => {
@@ -990,13 +1467,17 @@ describe("WP 3.1 controller and trigger callers", () => {
       config: {},
     });
 
-    await expect(fireTrigger(trigger, { source: "schedule" })).rejects.toMatchObject({
-      reasonCode: "auto_rereview_limit",
-    });
+    const result = await fireTrigger(trigger, { source: "schedule" });
+    expect(result).toBeNull();
     expect(await runsOf(review.id)).toHaveLength(0);
     const [after] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
     expect(after.origin).toBe("auto");
     expect(after.userEngaged).toBe(false);
+    const [stored] = await db
+      .select()
+      .from(workflowTriggers)
+      .where(eq(workflowTriggers.id, trigger.id));
+    expect(stored.lastFiredAt).toBeNull();
   });
 
   it("scheduled trigger re-review keeps automatic origin and records an auto event", async () => {
@@ -1143,7 +1624,7 @@ describe("WP 3.3 submit gate", () => {
     expect(after.state).toBe("submitted");
   });
 
-  it("fails closed for submit when the repo config cannot be resolved", async () => {
+  it("fails closed at submit when the repo config cannot be resolved", async () => {
     const repo = await insertRepo({ draftGatedReview: false });
     const review = await seedReview(repo, {
       repoUrl: "https://github.com/unregistered/other",
@@ -1157,8 +1638,11 @@ describe("WP 3.3 submit gate", () => {
     await expect(submitReview(review.id)).rejects.toMatchObject({
       reasonCode: "draft_gate",
       statusCode: 409,
+      message: expect.stringContaining("unregistered/other is not configured in Optio"),
     });
     expect(outside.submitCalls).toHaveLength(0);
+    const [after] = await db.select().from(prReviews).where(eq(prReviews.id, review.id));
+    expect(after.state).toBe("ready");
   });
 
   it("manual submit rejects a draft with draft_gate and leaves the verdict ready", async () => {
@@ -1230,6 +1714,7 @@ describe("WP 3.4 second derivation site and PR review snapshot default", () => {
     expect(after.state).toBe("reviewing");
     const events = await eventsOf(review.id);
     expect(events.filter((e) => e.trigger === "user_rereview")).toHaveLength(1);
+    expect(events.map((e) => e.trigger)).toEqual(["user_rereview"]);
   });
 
   it("admits only one of two concurrent automatic rereviews against the limit", async () => {

@@ -7,18 +7,25 @@ const setPullRequestDraft = vi.fn();
 const logInfo = vi.fn();
 const logError = vi.fn();
 const selectTaskState = vi.fn();
+const selectPending = vi.fn();
+let pendingQuery = false;
 
 const dbChain = {
   from: vi.fn(() => dbChain),
   where: vi.fn(() => dbChain),
-  limit: vi.fn(() => selectTaskState()),
+  limit: vi.fn(() => (pendingQuery ? selectPending() : selectTaskState())),
 };
 
 vi.mock("../db/client.js", () => ({
-  db: { select: vi.fn(() => dbChain) },
+  db: {
+    select: vi.fn((fields: Record<string, unknown>) => {
+      pendingQuery = Boolean(fields && "id" in fields);
+      return dbChain;
+    }),
+  },
 }));
 vi.mock("../db/schema.js", () => ({
-  tasks: { id: "id", state: "state" },
+  tasks: { id: "id", state: "state", prUrl: "pr_url" },
 }));
 
 vi.mock("./repo-service.js", () => ({
@@ -70,7 +77,9 @@ beforeEach(() => {
   logInfo.mockReset();
   logError.mockReset();
   selectTaskState.mockReset();
-  selectTaskState.mockResolvedValue([{ state: "cancelled" }]);
+  selectTaskState.mockResolvedValue([]);
+  selectPending.mockReset();
+  selectPending.mockResolvedValue([]);
   getRepoByUrl.mockResolvedValue(repo());
   getGitPlatformForRepo.mockResolvedValue({
     platform: { setPullRequestDraft },
@@ -102,6 +111,31 @@ describe("markPrDraftBeforeWork", () => {
 
     expect(setPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 42, false);
     expect(logError).not.toHaveBeenCalled();
+  });
+
+  it("keeps the PR draft when another task is still pending on it", async () => {
+    selectPending.mockResolvedValue([{ id: "task-2" }]);
+
+    await markPrReadyAfterWork(target());
+
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reasonCode: "draft_gate.skip",
+        reason: "pr_work_pending",
+        prUrl: PR_URL,
+        taskId: "task-1",
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("still marks a PR draft before work while another task is pending", async () => {
+    selectPending.mockResolvedValue([{ id: "task-2" }]);
+
+    await markPrDraftBeforeWork(target());
+
+    expect(setPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 42, true);
   });
 
   it("skips when the repo flag is off", async () => {
@@ -206,6 +240,32 @@ describe("markPrDraftBeforeWork", () => {
     );
   });
 
+  it("skips a PR URL that belongs to another repository", async () => {
+    await markPrDraftBeforeWork(
+      target({ prUrl: "https://github.com/other/repo/pull/42", prNumber: 42 }),
+    );
+
+    expect(getGitPlatformForRepo).not.toHaveBeenCalled();
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ reasonCode: "draft_gate.skip", reason: "repo_mismatch" }),
+      expect.any(String),
+    );
+  });
+
+  it("skips a PR URL on another host", async () => {
+    await markPrDraftBeforeWork(
+      target({ prUrl: "https://github.example/other/app/pull/42", prNumber: 42 }),
+    );
+
+    expect(getGitPlatformForRepo).not.toHaveBeenCalled();
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ reasonCode: "draft_gate.skip", reason: "repo_mismatch" }),
+      expect.any(String),
+    );
+  });
+
   it("works with explicit repo and PR coordinates without a task", async () => {
     await markPrDraftBeforeWork({
       repoUrl: REPO_URL,
@@ -275,7 +335,7 @@ describe("markPrDraftBeforeWork", () => {
 
 describe("restorePrReadyIfWorkNotPending", () => {
   it("marks the PR ready when the task is no longer in a work-pending state", async () => {
-    selectTaskState.mockResolvedValue([{ state: "cancelled" }]);
+    selectTaskState.mockResolvedValueOnce([{ state: "cancelled" }]).mockResolvedValueOnce([]);
 
     await restorePrReadyIfWorkNotPending(target(), "task-1");
 
@@ -293,19 +353,100 @@ describe("restorePrReadyIfWorkNotPending", () => {
     },
   );
 
-  it("does nothing when the task row is gone", async () => {
+  it("marks the PR ready when the task row is gone and no other work is pending on the PR", async () => {
     selectTaskState.mockResolvedValue([]);
 
     await restorePrReadyIfWorkNotPending(target(), "task-1");
 
+    expect(setPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 42, false);
+  });
+
+  it("keeps the PR draft when the task row is gone but another task is pending on the PR", async () => {
+    selectTaskState.mockResolvedValueOnce([]);
+    selectPending.mockResolvedValueOnce([{ id: "task-2" }]);
+
+    await restorePrReadyIfWorkNotPending(target(), "task-1");
+
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "pr_work_pending" }),
+      expect.any(String),
+    );
+  });
+
+  it("keeps the PR draft when the task finished but another task is pending on the PR", async () => {
+    selectTaskState.mockResolvedValueOnce([
+      { state: "completed", updatedAt: new Date("2026-01-01T00:00:00Z") },
+    ]);
+    selectPending.mockResolvedValueOnce([{ id: "task-2" }]);
+
+    await restorePrReadyIfWorkNotPending(target(), "task-1");
+
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "pr_work_pending" }),
+      expect.any(String),
+    );
+  });
+
+  it("marks the PR ready when there is no task yet and nothing is pending on the PR", async () => {
+    selectTaskState.mockResolvedValue([]);
+
+    await restorePrReadyIfWorkNotPending(target({ taskId: null }));
+
+    expect(setPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 42, false);
+  });
+
+  it("keeps the PR draft when no task id is given but work is pending on the PR", async () => {
+    selectPending.mockResolvedValue([{ id: "task-2" }]);
+
+    await restorePrReadyIfWorkNotPending(target({ taskId: null }));
+
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "pr_work_pending" }),
+      expect.any(String),
+    );
+  });
+
+  it("skips the restore when the task changed since the expected version", async () => {
+    selectTaskState.mockResolvedValue([
+      { state: "cancelled", updatedAt: new Date("2026-01-02T00:00:00Z") },
+    ]);
+
+    await restorePrReadyIfWorkNotPending(target(), "task-1", {
+      expectedVersion: new Date("2026-01-01T00:00:00Z"),
+    });
+
     expect(setPullRequestDraft).not.toHaveBeenCalled();
   });
 
-  it("marks the PR ready when there is no task yet", async () => {
-    await restorePrReadyIfWorkNotPending(target({ taskId: null }));
+  it("restores when the task is still at the expected version", async () => {
+    selectTaskState.mockResolvedValueOnce([
+      { state: "cancelled", updatedAt: new Date("2026-01-01T00:00:00Z") },
+    ]);
 
-    expect(dbChain.from).not.toHaveBeenCalled();
+    await restorePrReadyIfWorkNotPending(target(), "task-1", {
+      expectedVersion: new Date("2026-01-01T00:00:00Z"),
+    });
+
     expect(setPullRequestDraft).toHaveBeenCalledWith(expect.anything(), 42, false);
+  });
+
+  it("logs restore_error and does not throw when the task lookup fails", async () => {
+    selectTaskState.mockRejectedValue(new Error("db down"));
+
+    await expect(restorePrReadyIfWorkNotPending(target(), "task-1")).resolves.toBeUndefined();
+
+    expect(setPullRequestDraft).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reasonCode: "draft_gate.restore_error",
+        taskId: "task-1",
+        error: "db down",
+      }),
+      expect.any(String),
+    );
   });
 });
 

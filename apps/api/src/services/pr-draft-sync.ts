@@ -1,5 +1,5 @@
 import { TaskState, parsePrUrl, parseRepoUrl, resolveRepoPlatform } from "@optio/shared";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { tasks } from "../db/schema.js";
 import { logger } from "../logger.js";
@@ -68,8 +68,23 @@ async function syncPrDraft(
     skip(target, "cautious_mode", prNumber);
     return;
   }
+  if (draft === false && (await hasPendingWorkOnPr(target, target.taskId ?? null))) {
+    skip(target, "pr_work_pending", prNumber);
+    return;
+  }
   if (resolveRepoPlatform(repoUrl, repo.gitPlatform) !== "github") {
     skip(target, "non_github", prNumber);
+    return;
+  }
+  const parsedRepo = parseRepoUrl(repoUrl, "github");
+  if (
+    parsedPr &&
+    (!parsedRepo ||
+      parsedPr.host.toLowerCase() !== parsedRepo.host.toLowerCase() ||
+      parsedPr.owner.toLowerCase() !== parsedRepo.owner.toLowerCase() ||
+      parsedPr.repo.toLowerCase() !== parsedRepo.repo.toLowerCase())
+  ) {
+    skip(target, "repo_mismatch", prNumber);
     return;
   }
 
@@ -129,22 +144,59 @@ const WORK_PENDING_STATES = new Set<string>([
   TaskState.NEEDS_ATTENTION,
 ]);
 
+async function hasPendingWorkOnPr(
+  target: PrDraftTarget,
+  excludeTaskId: string | null,
+): Promise<boolean> {
+  if (!target.prUrl) return false;
+  const [row] = await db
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      and(
+        or(
+          eq(tasks.prUrl, target.prUrl),
+          sql`EXISTS (SELECT 1 FROM task_prs tp WHERE tp.task_id = ${tasks.id} AND tp.url = ${target.prUrl})`,
+        ),
+        inArray(tasks.state, [...WORK_PENDING_STATES] as (
+          "pending" | "waiting_on_deps" | "queued" | "provisioning" | "running" | "needs_attention"
+        )[]),
+        ...(excludeTaskId ? [ne(tasks.id, excludeTaskId)] : []),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
 export async function restorePrReadyIfWorkNotPending(
   target: PrDraftTarget,
   taskId?: string | null,
+  opts: { expectedVersion?: Date } = {},
 ): Promise<void> {
   const id = taskId ?? target.taskId;
-  if (!id) {
-    await markPrReadyAfterWorkWithRetry(target);
-    return;
-  }
   try {
+    if (!id) {
+      if (await hasPendingWorkOnPr(target, null)) {
+        skip(target, "pr_work_pending", target.prNumber ?? null);
+        return;
+      }
+      await markPrReadyAfterWorkWithRetry(target);
+      return;
+    }
     const [row] = await db
-      .select({ state: tasks.state })
+      .select({ state: tasks.state, updatedAt: tasks.updatedAt })
       .from(tasks)
       .where(eq(tasks.id, id))
       .limit(1);
-    if (!row || WORK_PENDING_STATES.has(row.state)) return;
+    if (row && WORK_PENDING_STATES.has(row.state)) return;
+    if (row && opts.expectedVersion && row.updatedAt.getTime() !== opts.expectedVersion.getTime()) {
+      skip(target, "task_changed", target.prNumber ?? null);
+      return;
+    }
+    if (await hasPendingWorkOnPr(target, id)) {
+      skip(target, "pr_work_pending", target.prNumber ?? null);
+      return;
+    }
     await markPrReadyAfterWorkWithRetry(target);
   } catch (err) {
     logger.error(

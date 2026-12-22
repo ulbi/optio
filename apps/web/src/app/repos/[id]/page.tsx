@@ -1152,7 +1152,9 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
                 <div>
                   <span className="text-sm">Review only when ready for review</span>
                   <p className="text-[10px] text-text-muted/60 mt-0.5">
-                    Reviews start only for PRs that are ready for review, not drafts. GitHub only.
+                    The implementation instance keeps PRs draft while work is in progress and marks
+                    them ready when a run finishes successfully. The review instance starts reviews
+                    only for PRs that are ready for review, not drafts. GitHub only.
                   </p>
                 </div>
               </label>
@@ -1160,7 +1162,8 @@ export default function RepoDetailPage({ params }: { params: Promise<{ id: strin
                 <div className="p-3 rounded-md bg-warning/10 border border-warning/30">
                   <p className="text-xs text-warning">
                     Warning: Cautious Mode takes precedence over draft-gated review. While Cautious
-                    Mode is on, PRs stay drafts and draft-gated review has no effect.
+                    Mode is on, the implementation instance never marks a PR ready, so the PR stays
+                    a draft.
                   </p>
                 </div>
               )}

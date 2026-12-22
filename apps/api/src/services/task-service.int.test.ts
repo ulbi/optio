@@ -19,7 +19,7 @@ import { eq } from "drizzle-orm";
 import { Redis } from "ioredis";
 import { TaskState, InvalidTransitionError } from "@optio/shared";
 import { db } from "../db/client.js";
-import { taskEvents, tasks, users } from "../db/schema.js";
+import { taskComments, taskEvents, taskPrs, tasks, users } from "../db/schema.js";
 import { insertTask } from "../test-utils/integration/fixtures.js";
 import {
   TaskInputError,
@@ -326,6 +326,132 @@ describe("submitTask", () => {
     expect(task.state).toBe(TaskState.WAITING_ON_DEPS);
     const { taskQueue } = await import("../workers/task-worker.js");
     expect(await taskQueue.getJob(task.id)).toBeFalsy();
+  });
+
+  it("creates the task under a caller-supplied id and runs beforeQueue before queueing", async () => {
+    const id = randomUUID();
+    const seen: string[] = [];
+    const task = await submitTask(
+      { id, title: "t", prompt: "p", repoUrl: repoUrl() },
+      undefined,
+      async (created) => {
+        seen.push(created.id);
+      },
+    );
+    expect(task.id).toBe(id);
+    expect(task.state).toBe(TaskState.QUEUED);
+    expect(seen).toEqual([id]);
+    expect((await getTask(id))?.state).toBe(TaskState.QUEUED);
+    const { taskQueue } = await import("../workers/task-worker.js");
+    expect(await taskQueue.getJob(id)).toBeTruthy();
+  });
+
+  it("removes the created task when beforeQueue fails", async () => {
+    const id = randomUUID();
+    const url = repoUrl();
+    await expect(
+      submitTask({ id, title: "t", prompt: "p", repoUrl: url }, undefined, async () => {
+        throw new Error("attach failed");
+      }),
+    ).rejects.toThrow("attach failed");
+    expect(await getTask(id)).toBeNull();
+    expect(await db.select().from(taskEvents).where(eq(taskEvents.taskId, id))).toEqual([]);
+    expect(await db.select().from(tasks).where(eq(tasks.id, id))).toEqual([]);
+  });
+
+  it("removes the created task when adding the queue job fails", async () => {
+    const { taskQueue } = await import("../workers/task-worker.js");
+    const addSpy = vi.spyOn(taskQueue, "add").mockRejectedValueOnce(new Error("redis down"));
+    const id = randomUUID();
+    try {
+      await expect(submitTask({ id, title: "t", prompt: "p", repoUrl: repoUrl() })).rejects.toThrow(
+        "redis down",
+      );
+    } finally {
+      addSpy.mockRestore();
+    }
+    expect(await getTask(id)).toBeNull();
+    expect(await db.select().from(taskEvents).where(eq(taskEvents.taskId, id))).toEqual([]);
+  });
+
+  it("leaves a pre-existing task untouched when submitTask with its id fails", async () => {
+    const existing = await insertTask();
+    await db
+      .insert(taskEvents)
+      .values({ taskId: existing.id, toState: TaskState.QUEUED, trigger: "seed" });
+    await expect(
+      submitTask(
+        { id: existing.id, title: "t", prompt: "p", repoUrl: existing.repoUrl },
+        undefined,
+        async () => {
+          throw new Error("attach failed");
+        },
+      ),
+    ).rejects.toThrow("attach failed");
+    expect((await getTask(existing.id))?.state).toBe(existing.state);
+    expect(await getTaskEvents(existing.id)).toHaveLength(1);
+  });
+
+  it("removes the created task with comments and keeps the original error when beforeQueue fails", async () => {
+    const id = randomUUID();
+    await expect(
+      submitTask(
+        { id, title: "t", prompt: "p", repoUrl: repoUrl() },
+        undefined,
+        async (created) => {
+          await db.insert(taskComments).values({ taskId: created.id, content: "note" });
+          throw new Error("attach failed");
+        },
+      ),
+    ).rejects.toThrow("attach failed");
+    expect(await getTask(id)).toBeNull();
+    expect(await db.select().from(taskComments).where(eq(taskComments.taskId, id))).toEqual([]);
+    expect(await db.select().from(taskEvents).where(eq(taskEvents.taskId, id))).toEqual([]);
+  });
+
+  it("leaves a task that already left pending untouched when adding the queue job fails", async () => {
+    const { taskQueue } = await import("../workers/task-worker.js");
+    const id = randomUUID();
+    const prUrl = "https://github.com/it-org/submit-race/pull/1";
+    const addSpy = vi.spyOn(taskQueue, "add").mockImplementationOnce(async () => {
+      await transitionTask(id, TaskState.PROVISIONING, "worker_won");
+      throw new Error("redis down");
+    });
+    try {
+      await expect(
+        submitTask(
+          { id, title: "t", prompt: "p", repoUrl: repoUrl() },
+          undefined,
+          async (created) => {
+            await db.insert(taskPrs).values({
+              taskId: created.id,
+              repoUrl: "https://github.com/it-org/submit-race",
+              number: 1,
+              url: prUrl,
+              source: "attached",
+            });
+          },
+        ),
+      ).rejects.toThrow("redis down");
+    } finally {
+      addSpy.mockRestore();
+    }
+    expect((await getTask(id))?.state).toBe(TaskState.PROVISIONING);
+    expect((await getTaskEvents(id)).length).toBeGreaterThan(0);
+    expect(await db.select().from(taskPrs).where(eq(taskPrs.taskId, id))).toHaveLength(1);
+  });
+
+  it("removes the row it inserted when the creation event fails", async () => {
+    const url = repoUrl();
+    const spy = vi.spyOn(eventBus, "publishEvent").mockRejectedValueOnce(new Error("redis down"));
+    try {
+      await expect(submitTask({ title: "t", prompt: "p", repoUrl: url })).rejects.toThrow(
+        "redis down",
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await db.select().from(tasks).where(eq(tasks.repoUrl, url))).toEqual([]);
   });
 
   it("refuses an agent that can't run on a machine before creating anything", async () => {
